@@ -6,7 +6,8 @@ import Mulai from "./pages/Mulai";
 import Cara from "./pages/Cara";
 import Scan from "./pages/Scan";
 import Bayar from "./pages/Bayar";
-import Selesai from "./pages/Selesai";`nimport BayarKembali from "./pages/BayarKembali";
+import Selesai from "./pages/Selesai";
+import BayarKembali from "./pages/BayarKembali";
 import Masuk from "./pages/Masuk";
 import Layout from "./staff/Layout";
 import Dashboard from "./staff/Dashboard";
@@ -43,7 +44,8 @@ export default function App() {
         <Route path="/cara" element={<Cara />} />
         <Route path="/scan" element={<Scan />} />
         <Route path="/bayar" element={<Bayar />} />
-        <Route path="/selesai" element={<Selesai />} />`n        <Route path="/pembayaran/kembali" element={<BayarKembali />} />
+        <Route path="/selesai" element={<Selesai />} />
+        <Route path="/pembayaran/kembali" element={<BayarKembali />} />
         <Route path="/petugas" element={<Layout />}>
           <Route index element={<Awal />} />
           <Route path="produk" element={<Produk />} />

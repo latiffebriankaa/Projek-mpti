@@ -68,6 +68,16 @@ class BatalIn(BaseModel):
     alasan: str = Field(min_length=3, max_length=200)
 
 
+class RefundIn(BaseModel):
+    alasan: str = Field(min_length=3, max_length=200)
+    kondisi_barang: Literal["layak_jual", "susut"] = "layak_jual"
+    referensi_manual: Optional[str] = Field(default=None, max_length=100)
+
+
+class RefundKonfirmasiIn(BaseModel):
+    referensi_manual: Optional[str] = Field(default=None, max_length=100)
+
+
 class StokMasukIn(BaseModel):
     produk_id: int
     jumlah: int = Field(ge=1, le=1_000_000)

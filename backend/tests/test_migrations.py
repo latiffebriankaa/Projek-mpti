@@ -36,7 +36,7 @@ def test_migration_cli_upgrades_database(tmp_path):
     assert result.returncode == 0, result.stderr
     engine = create_engine(database_url)
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0005_midtrans_snap_session"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0006_refund_details"
     engine.dispose()
 
 
@@ -147,6 +147,7 @@ def test_upgrade_empty_database_creates_current_tables(tmp_path):
         },
         "refund": {
             ("pembayaran_id", "pembayaran", "id"),
+            ("diproses_oleh", "pengguna", "id"),
         },
     }
     for table_name, expected in expected_foreign_keys.items():
@@ -308,7 +309,7 @@ def test_upgrade_adds_training_samples_to_baseline_database(tmp_path):
     inspector = inspect(engine)
     assert "sampel_latih" in inspector.get_table_names()
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0005_midtrans_snap_session"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0006_refund_details"
     engine.dispose()
 
 
@@ -341,5 +342,5 @@ def test_payment_refund_migration_adds_schema_to_0003_database(tmp_path):
     )
     assert transaction_status["type"].length == 24
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0005_midtrans_snap_session"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0006_refund_details"
     engine.dispose()

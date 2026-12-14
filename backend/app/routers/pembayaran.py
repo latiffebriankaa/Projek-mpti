@@ -75,6 +75,7 @@ def notifikasi(data: NotifikasiMidtrans, db: Session = Depends(get_db)):
     )
     cek_status_terkini = (
         status.status in ("berhasil", "gagal", "kedaluwarsa")
+        or status.refund_status is not None
         or status_sukses_tidak_konsisten
         or (current_status in ("gagal", "kedaluwarsa") and status.status != current_status)
     )
@@ -83,7 +84,7 @@ def notifikasi(data: NotifikasiMidtrans, db: Session = Depends(get_db)):
     if cek_status_terkini:
         status = _status_provider(data.order_id)
         provider_verified = True
-        if status.status == "berhasil":
+        if status.status == "berhasil" and status.refund_status is None:
             provider_verified = False
     try:
         svc.terapkan_status_midtrans(
@@ -120,7 +121,7 @@ def status_pembayaran(
     )
     if not pembayaran:
         raise HTTPException(404, "Pembayaran tidak ditemukan")
-    if pembayaran.status == "menunggu":
+    if pembayaran.status == "menunggu" or (pembayaran.refund and pembayaran.refund.status == "menunggu"):
         try:
             pembayaran = svc.rekonsiliasi_pembayaran(db, pembayaran)
         except (

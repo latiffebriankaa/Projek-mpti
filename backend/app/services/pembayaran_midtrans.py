@@ -29,6 +29,7 @@ class ProviderStatus:
     order_id: str | None = None
     gross_amount: Decimal | None = None
     provider_transaction_id: str | None = None
+    refund_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ def normalisasi_status(response: Any, is_notification: bool = False) -> Provider
         status = "berhasil" if success_status_valid else "menunggu"
     elif transaction_status == "capture":
         status = "berhasil" if success_status_valid else "menunggu"
+    elif transaction_status == "refund":
+        status = "berhasil" if (not is_notification or response.get("status_code") == "200") else "menunggu"
     elif transaction_status == "pending":
         status = "menunggu"
     elif transaction_status in ("deny", "cancel"):
@@ -100,6 +103,21 @@ def normalisasi_status(response: Any, is_notification: bool = False) -> Provider
         status = "kedaluwarsa"
     else:
         status = "menunggu"
+    refund_status = None
+    refunds = response.get("refunds")
+    if isinstance(refunds, list):
+        for entry in refunds:
+            if isinstance(entry, dict):
+                entry_status = entry.get("refund_status")
+                if entry_status in ("success", "completed"):
+                    refund_status = "berhasil"
+                    break
+                if entry_status in ("failure", "failed"):
+                    refund_status = "gagal"
+    if refund_status is None and transaction_status == "refund" and (
+        not is_notification or response.get("status_code") == "200"
+    ):
+        refund_status = "berhasil"
     payment_type = response.get("payment_type")
     order_id = response.get("order_id")
     transaction_id = response.get("transaction_id")
@@ -119,6 +137,7 @@ def normalisasi_status(response: Any, is_notification: bool = False) -> Provider
         order_id=order_id if isinstance(order_id, str) else None,
         gross_amount=gross_amount,
         provider_transaction_id=transaction_id if isinstance(transaction_id, str) else None,
+        refund_status=refund_status,
     )
 
 

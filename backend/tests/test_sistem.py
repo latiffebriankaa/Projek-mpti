@@ -74,8 +74,13 @@ def test_batal_transaksi(client, admin, kasir):
     p = produk_baru(client, admin, "uji_batal", 2000, 4)
     t = client.post("/api/transaksi", headers=kasir, json={"item": [{"produk_id": p["id"], "jumlah": 4}], "metode_bayar": "qris_simulasi"}).json()
     assert client.post(f"/api/transaksi/{t['id']}/batal", headers=kasir, json={"alasan": "salah input"}).status_code == 403
-    assert client.post(f"/api/transaksi/{t['id']}/batal", headers=admin, json={"alasan": "salah input"}).json()["status"] == "batal"
-    assert client.post(f"/api/transaksi/{t['id']}/batal", headers=admin, json={"alasan": "lagi"}).status_code == 409
+    assert client.post(f"/api/transaksi/{t['id']}/batal", headers=admin, json={"alasan": "salah input"}).status_code == 409
+    assert client.post(f"/api/transaksi/{t['id']}/refund", headers=kasir, json={"alasan": "salah input"}).status_code == 403
+    ref = client.post(f"/api/transaksi/{t['id']}/refund", headers=admin, json={"alasan": "salah input", "kondisi_barang": "layak_jual"})
+    assert ref.status_code == 200 and ref.json()["pembayaran"]["refund"]["status"] == "manual_perlu_diproses"
+    konf = client.post(f"/api/transaksi/{t['id']}/refund/konfirmasi", headers=admin, json={})
+    assert konf.status_code == 200 and konf.json()["pembayaran"]["refund"]["status"] == "manual_berhasil"
+    assert client.post(f"/api/transaksi/{t['id']}/refund", headers=admin, json={"alasan": "lagi"}).status_code == 409
     assert next(x for x in client.get("/api/produk", headers=kasir).json() if x["id"] == p["id"])["stok"] == 4
 
 

@@ -10,7 +10,17 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from .. import config
-from ..models import DetailTransaksi, IdempotensiTransaksi, Pembayaran, Produk, ReservasiStok, RiwayatDeteksi, Transaksi
+from ..models import (
+    DetailTransaksi,
+    IdempotensiTransaksi,
+    Pembayaran,
+    PergerakanStok,
+    Produk,
+    Refund,
+    ReservasiStok,
+    RiwayatDeteksi,
+    Transaksi,
+)
 from ..models.entities import sekarang
 from . import log, pembayaran_midtrans, reservasi
 from .stok import ubah_stok
@@ -49,6 +59,9 @@ def serialisasi(t: Transaksi) -> dict:
                 "provider_refund_id": pembayaran.refund.provider_refund_id,
                 "jumlah": pembayaran.refund.jumlah,
                 "status": pembayaran.refund.status,
+                "alasan": pembayaran.refund.alasan,
+                "kondisi_barang": pembayaran.refund.kondisi_barang,
+                "referensi_manual": pembayaran.refund.referensi_manual,
                 "selesai_pada": pembayaran.refund.selesai_pada.isoformat(timespec="seconds")
                 if pembayaran.refund.selesai_pada else None,
             } if pembayaran.refund else None),
@@ -57,6 +70,56 @@ def serialisasi(t: Transaksi) -> dict:
                   "harga_satuan": d.harga_satuan, "subtotal": d.subtotal, "sumber": d.sumber}
                  for d in t.detail],
     }
+
+
+_JENIS_REFUND_PROVIDER = {"credit_card", "qris", "gopay", "shopeepay", "akulaku"}
+
+
+def _terapkan_refund_berhasil(
+    db,
+    transaksi: Transaksi,
+    refund: Refund,
+    status_akhir: str,
+    referensi_manual: str | None = None,
+) -> None:
+    if not refund.stok_diproses:
+        produk_ids = sorted({detail.produk_id for detail in transaksi.detail})
+        produk = {
+            item.id: item
+            for item in db.scalars(
+                select(Produk)
+                .where(Produk.id.in_(produk_ids))
+                .order_by(Produk.id)
+                .with_for_update()
+            )
+        }
+        if refund.kondisi_barang == "layak_jual":
+            for detail in transaksi.detail:
+                ubah_stok(
+                    db,
+                    produk[detail.produk_id],
+                    "pembatalan",
+                    detail.jumlah,
+                    refund.diproses_oleh,
+                    referensi=f"REF-{transaksi.id}",
+                    catatan=f"Refund: {refund.alasan}",
+                )
+        else:
+            for detail in transaksi.detail:
+                db.add(PergerakanStok(
+                    produk_id=detail.produk_id,
+                    jenis="susut_refund",
+                    jumlah=0,
+                    stok_setelah=produk[detail.produk_id].stok,
+                    referensi=f"REF-{transaksi.id}",
+                    catatan=f"Susut refund: {refund.alasan}",
+                    pengguna_id=refund.diproses_oleh,
+                ))
+        refund.stok_diproses = True
+    refund.status = status_akhir
+    refund.selesai_pada = refund.selesai_pada or sekarang()
+    if referensi_manual is not None:
+        refund.referensi_manual = referensi_manual
 
 
 def _hash_permintaan(data) -> str:
@@ -100,9 +163,18 @@ def terapkan_status_midtrans(
             and not provider_verified
         ):
             raise StatusProviderPerluDiverifikasi("Status terminal berubah saat notifikasi diproses")
-        if pembayaran.status == "berhasil" or (
-            pembayaran.status in ("gagal", "kedaluwarsa") and status.status != "berhasil"
-        ):
+        if pembayaran.status == "berhasil":
+            refund = pembayaran.refund
+            if refund and refund.status == "menunggu" and status.refund_status in ("berhasil", "gagal"):
+                if not provider_verified:
+                    raise StatusProviderPerluDiverifikasi("Status refund perlu diverifikasi ke provider")
+                if status.refund_status == "berhasil":
+                    _terapkan_refund_berhasil(db, transaksi, refund, "berhasil")
+                else:
+                    refund.status = "gagal"
+            db.commit()
+            return pembayaran
+        if pembayaran.status in ("gagal", "kedaluwarsa") and status.status != "berhasil":
             db.commit()
             return pembayaran
 
@@ -150,7 +222,8 @@ def terapkan_status_midtrans(
 
 
 def rekonsiliasi_pembayaran(db, pembayaran: Pembayaran) -> Pembayaran:
-    if pembayaran.status != "menunggu":
+    refund_menunggu = pembayaran.refund and pembayaran.refund.status == "menunggu"
+    if pembayaran.status != "menunggu" and not refund_menunggu:
         return pembayaran
     order_id = pembayaran.provider_order_id
     db.rollback()
@@ -329,16 +402,134 @@ def batalkan(db, pengguna, trx_id: int, alasan: str) -> Transaksi:
         raise HTTPException(409, "Transaksi sudah dibatalkan")
     if t.status == "menunggu_pembayaran":
         raise HTTPException(409, "Status pembayaran harus diverifikasi sebelum transaksi dibatalkan")
+    raise HTTPException(409, "Transaksi yang sudah dibayar harus diproses melalui refund")
+
+
+def minta_refund_transaksi(db, admin, trx_id: int, data) -> Transaksi:
     try:
-        for d in t.detail:
-            ubah_stok(db, d.produk, "pembatalan", d.jumlah, pengguna.id, referensi=f"TRX-{t.id}")
-        t.status = "batal"
-        t.alasan_batal = alasan
-        t.dibatalkan_oleh = pengguna.id
-        t.waktu_batal = sekarang()
-        log.catat(db, pengguna.id, "batal", "transaksi", t.id, {"alasan": alasan})
+        t = db.scalar(select(Transaksi).where(Transaksi.id == trx_id).with_for_update())
+        if not t:
+            raise HTTPException(404, "Transaksi tidak ditemukan")
+        if t.status != "selesai":
+            raise HTTPException(409, "Hanya transaksi selesai yang dapat direfund")
+        if t.total < 1:
+            raise HTTPException(400, "Total transaksi harus lebih besar dari nol untuk direfund")
+
+        pembayaran = t.pembayaran
+        if not pembayaran:
+            pembayaran = Pembayaran(
+                transaksi_id=t.id,
+                provider_order_id=f"LOCAL-{t.id}",
+                jumlah=t.total,
+                status="berhasil",
+                kedaluwarsa_pada=t.waktu,
+                jenis_pembayaran=t.metode_bayar,
+                dibuat_pada=t.waktu,
+                diperbarui_pada=sekarang(),
+                berhasil_pada=t.waktu,
+            )
+            db.add(pembayaran)
+            db.flush()
+
+        refund = pembayaran.refund
+        if refund and refund.status != "gagal":
+            raise HTTPException(409, "Refund untuk transaksi ini sudah ada atau sedang diproses")
+
+        bisa_provider = (
+            t.metode_bayar == "midtrans_snap"
+            and pembayaran.status == "berhasil"
+            and pembayaran.jumlah > 0
+            and (pembayaran.jenis_pembayaran or "").lower() in _JENIS_REFUND_PROVIDER
+        )
+
+        if not refund:
+            refund = Refund(
+                pembayaran_id=pembayaran.id,
+                jumlah=t.total,
+                status="menunggu" if bisa_provider else "manual_perlu_diproses",
+                alasan=data.alasan,
+                kondisi_barang=data.kondisi_barang,
+                referensi_manual=data.referensi_manual,
+                diproses_oleh=admin.id,
+            )
+            db.add(refund)
+        else:
+            refund.alasan = data.alasan
+            refund.kondisi_barang = data.kondisi_barang
+            refund.referensi_manual = data.referensi_manual
+            refund.diproses_oleh = admin.id
+            refund.status = "menunggu" if bisa_provider else "manual_perlu_diproses"
+
+        if not bisa_provider:
+            log.catat(db, admin.id, "minta_refund_manual", "transaksi", t.id, {
+                "alasan": data.alasan, "kondisi_barang": data.kondisi_barang,
+            })
+            db.commit()
+            db.refresh(t)
+            return t
+
+        refund_key = f"REF-{t.id}-{uuid4().hex[:8]}"
+        refund.provider_refund_id = refund_key
+        order_id = pembayaran.provider_order_id
+        amount = t.total
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return t
+
+    try:
+        provider_refund = pembayaran_midtrans.minta_refund(order_id, amount, data.alasan, refund_key)
+    except pembayaran_midtrans.MidtransConfigurationError as exc:
+        db.rollback()
+        r_del = db.scalar(select(Refund).where(Refund.provider_refund_id == refund_key))
+        if r_del and r_del.status == "menunggu":
+            db.delete(r_del)
+            db.commit()
+        raise HTTPException(503, str(exc)) from exc
+    except pembayaran_midtrans.MidtransProviderError as exc:
+        raise HTTPException(
+            502,
+            "Permintaan refund ke Midtrans belum dapat dipastikan; status refund menunggu verifikasi.",
+        ) from exc
+
+    try:
+        db.expire_all()
+        t = db.scalar(select(Transaksi).where(Transaksi.id == trx_id).with_for_update())
+        refund = db.scalar(
+            select(Refund).where(Refund.pembayaran_id == t.pembayaran.id).with_for_update()
+        )
+        if provider_refund.refund_id:
+            refund.provider_refund_id = provider_refund.refund_id
+        if provider_refund.status == "berhasil":
+            _terapkan_refund_berhasil(db, t, refund, "berhasil")
+        elif provider_refund.status == "gagal":
+            refund.status = "gagal"
+        log.catat(db, admin.id, "minta_refund", "transaksi", t.id, {
+            "alasan": data.alasan, "kondisi_barang": data.kondisi_barang, "status": refund.status,
+        })
+        db.commit()
+        db.refresh(t)
+        return t
+    except Exception:
+        db.rollback()
+        raise
+
+
+def konfirmasi_refund_manual(db, admin, trx_id: int, data) -> Transaksi:
+    try:
+        t = db.scalar(select(Transaksi).where(Transaksi.id == trx_id).with_for_update())
+        if not t or not t.pembayaran or not t.pembayaran.refund:
+            raise HTTPException(404, "Data refund transaksi tidak ditemukan")
+        refund = t.pembayaran.refund
+        if refund.status != "manual_perlu_diproses":
+            raise HTTPException(409, "Refund tidak berada dalam status menunggu konfirmasi manual")
+        refund.diproses_oleh = admin.id
+        ref_manual = data.referensi_manual if data.referensi_manual is not None else refund.referensi_manual
+        _terapkan_refund_berhasil(db, t, refund, "manual_berhasil", referensi_manual=ref_manual)
+        log.catat(db, admin.id, "konfirmasi_refund", "transaksi", t.id, {"referensi_manual": refund.referensi_manual})
+        db.commit()
+        db.refresh(t)
+        return t
+    except Exception:
+        db.rollback()
+        raise

@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 
-from ..models import DetailTransaksi, Produk, Transaksi
+from ..models import DetailTransaksi, Pembayaran, Produk, Refund, Transaksi
 
 
 def _rentang(dari: date, sampai: date):
@@ -11,7 +11,17 @@ def _rentang(dari: date, sampai: date):
 
 def ringkasan(db, dari: date, sampai: date) -> dict:
     a, b = _rentang(dari, sampai)
-    ok = (Transaksi.status == "selesai", Transaksi.waktu >= a, Transaksi.waktu < b)
+    sudah_refund = (
+        select(Pembayaran.transaksi_id)
+        .join(Refund, Refund.pembayaran_id == Pembayaran.id)
+        .where(Refund.status.in_(("berhasil", "manual_berhasil")))
+    )
+    ok = (
+        Transaksi.status == "selesai",
+        ~Transaksi.id.in_(sudah_refund),
+        Transaksi.waktu >= a,
+        Transaksi.waktu < b,
+    )
 
     jml, omzet = db.execute(select(func.count(Transaksi.id), func.coalesce(func.sum(Transaksi.total), 0)).where(*ok)).one()
     batal = db.scalar(select(func.count(Transaksi.id)).where(

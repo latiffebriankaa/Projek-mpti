@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import hanya_admin, pengguna_aktif
 from ..models import Pembayaran, Pengguna, Transaksi
-from ..schemas import BatalIn, SnapCheckoutResponse, TransaksiIn
+from ..schemas import BatalIn, RefundIn, RefundKonfirmasiIn, SnapCheckoutResponse, TransaksiIn
 from ..services import pembayaran_midtrans
 from ..services import transaksi as svc
 
@@ -111,3 +111,15 @@ def detail(tid: int, u: Pengguna = Depends(pengguna_aktif), db: Session = Depend
 @router.post("/{tid}/batal")
 def batal(tid: int, data: BatalIn, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
     return svc.serialisasi(svc.batalkan(db, u, tid, data.alasan))
+
+
+@router.post("/{tid}/refund")
+def minta_refund(tid: int, data: RefundIn, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+    return svc.serialisasi(svc.minta_refund_transaksi(db, u, tid, data))
+
+
+@router.post("/{tid}/refund/konfirmasi")
+def konfirmasi_refund(
+    tid: int, data: RefundKonfirmasiIn, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)
+):
+    return svc.serialisasi(svc.konfirmasi_refund_manual(db, u, tid, data))

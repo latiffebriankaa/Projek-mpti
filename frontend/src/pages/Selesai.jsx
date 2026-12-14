@@ -17,6 +17,8 @@ export default function Selesai() {
   }, []);
   if (!transaksi) return null;
   const tunai = transaksi.metode_bayar === "tunai";
+  const jenis = transaksi.pembayaran?.jenis_pembayaran;
+  const labelMetode = tunai ? "Tunai" : transaksi.metode_bayar === "midtrans_snap" ? (jenis ? `Online (${jenis.replaceAll("_", " ")})` : "Online (Midtrans)") : "QRIS";
 
   return (
     <main className="layar tengah">
@@ -26,7 +28,7 @@ export default function Selesai() {
         <p className="redup">Terima kasih telah berbelanja, silakan datang lagi.</p>
         <div className="kartu rincian">
           <div><span>ID Transaksi</span><b>{kodeTrx(transaksi.id)}</b></div>
-          <div><span>Metode Pembayaran</span><b>{tunai ? "Tunai" : "QRIS"}</b></div>
+          <div><span>Metode Pembayaran</span><b>{labelMetode}</b></div>
           {tunai && <div><span>Uang Diterima</span><b>{rupiah(transaksi.uang_diterima)}</b></div>}
           {tunai && <div><span>Kembalian</span><b>{rupiah(transaksi.kembalian)}</b></div>}
           <div className="total"><span>Total Pembayaran</span><b>{rupiah(transaksi.total)}</b></div>

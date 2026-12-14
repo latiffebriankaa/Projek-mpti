@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api, rupiah } from "../api";
 import { Galat, Kepala, Modal } from "../components/Umum";
 import { IkonKamera, IkonKotak } from "../components/Ikon";
+import SesiTidakAktif from "../components/SesiTidakAktif";
 import { useKiosk } from "../kiosk";
 
 export default function Scan() {
@@ -15,6 +16,7 @@ export default function Scan() {
   const [rasio, setRasio] = useState(deteksi ? deteksi.lebar / deteksi.tinggi : 4 / 3);
   const [sibuk, setSibuk] = useState(false);
   const [galat, setGalat] = useState("");
+  const [ditolak, setDitolak] = useState(false); // izin kamera ditolak
   const [info, setInfo] = useState("");
   const [manual, setManual] = useState(false);
   const [otomatis, setOtomatis] = useState(true);
@@ -32,7 +34,7 @@ export default function Scan() {
   useEffect(() => { if (!deteksi) nyalakan(); /* eslint-disable-next-line */ }, []);
 
   async function nyalakan() {
-    setGalat("");
+    setGalat(""); setDitolak(false);
     if (!navigator.mediaDevices?.getUserMedia) {
       setGalat("Kamera tidak tersedia. Pastikan situs dibuka lewat HTTPS, atau gunakan tombol Unggah foto.");
       return;
@@ -49,7 +51,7 @@ export default function Scan() {
         }
       });
     } catch {
-      setGalat("Izin kamera ditolak atau kamera tidak ditemukan. Anda tetap dapat memakai Unggah foto.");
+      setDitolak(true);
     }
   }
 
@@ -145,6 +147,12 @@ export default function Scan() {
     r.readAsDataURL(f);
   }
 
+  const yakin = (nama) => {
+    const k = (deteksi?.kotak || []).filter((x) => x.nama === nama);
+    return k.length ? Math.round(Math.max(...k.map((x) => x.keyakinan)) * 100) : null;
+  };
+  const ragu = keranjang.filter((i) => i.ragu);
+
   const ulang = () => { setMode("mati"); setInfo(""); nyalakan(); };
 
   return (
@@ -153,7 +161,18 @@ export default function Scan() {
       <div className="grid-scan">
         <section className="panel-kamera">
           <div className="bingkai" style={{ aspectRatio: rasio }}>
-            {mode === "mati" && (
+            {mode === "mati" && ditolak && (
+              <div className="kamera-ditolak" role="alert">
+                <svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14.5 4h-5L8 6H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h12" /><path d="M21 17V8a2 2 0 0 0-2-2h-3l-1.5-2" /><circle cx="12" cy="12.5" r="3" /><path d="M3 3l18 18" /></svg>
+                <h3>Kamera belum diizinkan</h3>
+                <p>Izinkan akses kamera di browser lalu coba lagi. Jika kamera tidak tersedia, Anda bisa mengunggah foto produk.</p>
+                <div className="aksi-kamera">
+                  <button className="tombol" onClick={nyalakan}>Coba Lagi</button>
+                  <button className="tombol tipis" onClick={() => berkas.current?.click()}>Unggah Foto</button>
+                </div>
+              </div>
+            )}
+            {mode === "mati" && !ditolak && (
               <button className="kamera-kosong" onClick={nyalakan} aria-label="Nyalakan kamera">
                 <IkonKamera ukuran={44} />
                 <span>Ketuk untuk menyalakan kamera</span>
@@ -165,7 +184,7 @@ export default function Scan() {
               <>
                 {mode === "foto" && <img src={deteksi.foto} alt="Foto nampan" />}
                 {deteksi.kotak.map((k, i) => (
-                  <div key={i} className="kotak-deteksi" style={{
+                  <div key={i} className={`kotak-deteksi ${keranjang.find((x) => x.nama === k.nama)?.ragu ? "ragu" : ""}`} style={{
                     left: `${(k.kotak[0] / deteksi.lebar) * 100}%`, top: `${(k.kotak[1] / deteksi.tinggi) * 100}%`,
                     width: `${((k.kotak[2] - k.kotak[0]) / deteksi.lebar) * 100}%`,
                     height: `${((k.kotak[3] - k.kotak[1]) / deteksi.tinggi) * 100}%`,
@@ -177,7 +196,7 @@ export default function Scan() {
             )}
             {sibuk && <div className="memproses"><span className="putar" />Mengenali produk…</div>}
           </div>
-          <div className="aksi-kamera">
+          <div className="aksi-kamera" hidden={mode === "mati" && ditolak}>
             {mode === "hidup" && <button className="tombol" onClick={pindai} disabled={sibuk}>Pindai Sekarang</button>}
             {mode === "hidup" && <label className="centang"><input type="checkbox" checked={otomatis} onChange={(e) => setOtomatis(e.target.checked)} /> Pindai otomatis</label>}
             {mode === "foto" && <button className="tombol" onClick={ulang} disabled={sibuk}>Pindai Ulang</button>}
@@ -185,17 +204,21 @@ export default function Scan() {
             <button className="tombol tipis" onClick={() => berkas.current?.click()} disabled={sibuk}>Unggah foto</button>
             <input ref={berkas} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={unggah} />
           </div>
-          <Galat pesan={galat || catatan} />
-          {info && <p className="info-scan">{info}</p>}
+          <Galat pesan={galat} />
         </section>
 
         <aside className="panel-hasil">
           {keranjang.length === 0 ? (
-            <div className="kosong">
-              <IkonKotak ukuran={46} />
-              <strong>Belum ada produk</strong>
-              <span>Letakkan produk di nampan, sistem membacanya otomatis.</span>
-            </div>
+            <>
+              <h3>Belum Ada Produk</h3>
+              <div className="kosong">
+                <IkonKotak ukuran={46} />
+                <span>Letakkan produk di nampan, sistem membacanya otomatis.</span>
+              </div>
+              {ditolak
+                ? <div className="kotak-status err"><b>Kamera tidak dapat diakses</b>Izinkan kamera di pengaturan browser, atau unggah foto produk.</div>
+                : info && <div className="kotak-status err"><b>Produk tidak terdeteksi</b>Arahkan produk ke area kamera, lalu coba pindai kembali.</div>}
+            </>
           ) : (
             <>
               <h3>Hasil Deteksi</h3>
@@ -204,13 +227,21 @@ export default function Scan() {
                   <li key={i.produk_id}>
                     <div>
                       <b>{i.nama}</b>
-                      {i.ragu && <em className="lencana">Periksa</em>}
-                      <small>{rupiah(i.harga)}</small>
+                      {yakin(i.nama) !== null && <small className={i.ragu ? "ragu-teks" : ""}>Confidence {yakin(i.nama)}%</small>}
+                      <small className="jml">Jumlah : {i.jumlah}</small>
                     </div>
-                    <span className="qty">x{i.jumlah}{sisa[i.produk_id] !== undefined && <small className="sisa-stok">sisa {sisa[i.produk_id]}</small>}</span>
+                    <span className="qty">
+                      {i.ragu && <em className="lencana">Perlu diperiksa</em>}
+                      {sisa[i.produk_id] !== undefined && sisa[i.produk_id] <= 2 && <em className="lencana err">Sisa stok {sisa[i.produk_id]}</em>}
+                    </span>
                   </li>
                 ))}
               </ul>
+              {catatan
+                ? <div className="kotak-status err"><b>Stok tidak mencukupi</b>{catatan}</div>
+                : ragu.length > 0
+                  ? <div className="kotak-status warn"><b>Periksa {ragu.length} produk</b>Keyakinan sistem rendah. Pastikan nama dan jumlahnya sudah benar, atau ubah di halaman berikutnya.</div>
+                  : info && <div className="kotak-status ok"><b>Produk berhasil dikenali</b>Produk telah ditambahkan ke daftar.</div>}
             </>
           )}
           {deteksi?.perlu_tinjau?.length > 0 && (
@@ -235,10 +266,11 @@ export default function Scan() {
       </div>
 
       <footer className="bawah-scan">
-        <div className="total-scan"><span>Total Belanja :</span><b>{rupiah(total)}</b></div>
-        <button className="tombol lebar" disabled={keranjang.length === 0 || sibuk} onClick={lanjutBayar}>Lanjutkan Pembayaran</button>
+        <div className="total-scan"><span>Total sementara :</span><b>{rupiah(total)}</b></div>
+        <button className="tombol lebar" disabled={keranjang.length === 0 || sibuk} onClick={lanjutBayar}>{keranjang.length === 0 ? "Tambahkan produk untuk melanjutkan" : "Lanjut ke Pembayaran"}</button>
       </footer>
 
+      <SesiTidakAktif />
       {manual && <PilihProduk tutup={() => setManual(false)} pilih={(p) => { tambahManual(p); setManual(false); }} />}
     </main>
   );

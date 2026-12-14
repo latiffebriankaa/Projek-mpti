@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { api, rupiah } from "../api";
 import { Galat, Modal } from "../components/Umum";
 import { useAuth } from "../auth";
+import { useToast } from "../components/Toast";
 
 const kosong = { nama: "", nama_kelas: "", kategori: "", harga: "", stok: "", stok_minimum: "" };
 
 export default function Produk() {
   const { pengguna } = useAuth();
+  const toast = useToast();
   const admin = pengguna.peran === "admin";
   const [daftar, setDaftar] = useState([]);
   const [galat, setGalat] = useState("");
@@ -15,12 +17,18 @@ export default function Produk() {
   const muat = useCallback(() => api.get(`/api/produk${admin ? "?semua=true" : ""}`).then(setDaftar).catch((e) => setGalat(e.message)), [admin]);
   useEffect(() => { muat(); }, [muat]);
 
-  async function nonaktif(p) {
-    if (!confirm(`Nonaktifkan "${p.nama}"? Produk tidak muncul lagi di kasir, riwayat tetap tersimpan.`)) return;
-    try { await api.hapus(`/api/produk/${p.id}`); muat(); } catch (e) { setGalat(e.message); }
+  // Aksi yang bisa dibatalkan tidak perlu dialog "Apakah Anda yakin?": jalankan, lalu beri tombol Urungkan.
+  async function aktifkan(p, diam = false) {
+    try {
+      await api.patch(`/api/produk/${p.id}`, { aktif: true }); muat();
+      if (!diam) toast(`${p.nama} diaktifkan kembali.`);
+    } catch (e) { setGalat(e.message); }
   }
-  async function aktifkan(p) {
-    try { await api.patch(`/api/produk/${p.id}`, { aktif: true }); muat(); } catch (e) { setGalat(e.message); }
+  async function nonaktif(p) {
+    try {
+      await api.hapus(`/api/produk/${p.id}`); muat();
+      toast(`${p.nama} dinonaktifkan. Riwayat transaksi tetap tersimpan.`, { aksi: { label: "Urungkan", fn: () => aktifkan(p, true) } });
+    } catch (e) { setGalat(e.message); }
   }
 
   return (
@@ -36,7 +44,7 @@ export default function Produk() {
                 <td><b>{p.nama}</b></td><td>{p.kategori}</td><td><code>{p.nama_kelas}</code></td>
                 <td className="kn">{rupiah(p.harga)}</td>
                 <td className="kn">{p.stok} {p.menipis && p.aktif && <em className="lencana">Menipis</em>}</td>
-                <td>{p.aktif ? "Aktif" : "Nonaktif"}</td>
+                <td><span className={`pil ${p.aktif ? "aktif" : "mati"}`}>{p.aktif ? "Aktif" : "Nonaktif"}</span></td>
                 {admin && (
                   <td className="aksi">
                     <button className="tautan" onClick={() => setForm({ id: p.id, nama: p.nama, nama_kelas: p.nama_kelas, kategori: p.kategori, harga: p.harga, stok_minimum: p.stok_minimum })}>Ubah</button>
