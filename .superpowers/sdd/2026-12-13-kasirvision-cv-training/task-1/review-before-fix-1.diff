@@ -1,0 +1,602 @@
+# Task 1 snapshot diff (no Git repository)
+--- backend/app/main.py
++++ backend/app/main.py
+@@ -38,9 +38,6 @@
+     return {"nama_toko": config.NAMA_TOKO, "mode": config.DETEKSI_MODE}
+ 
+ 
+-app.mount("/uploads", StaticFiles(directory=config.UPLOAD_DIR), name="uploads")
+-
+-
+ class SPAStatic(StaticFiles):
+     """Layani build React; rute sisi-klien (mis. /transaksi) dikembalikan ke index.html."""
+ 
+--- backend/app/models/__init__.py
++++ backend/app/models/__init__.py
+@@ -7,5 +7,6 @@
+     Produk,
+     ReservasiStok,
+     RiwayatDeteksi,
++    SampelLatih,
+     Transaksi,
+ )
+--- backend/app/models/entities.py
++++ backend/app/models/entities.py
+@@ -5,7 +5,7 @@
+ from datetime import datetime
+ from typing import Optional
+ 
+-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
++from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+ from sqlalchemy.orm import Mapped, mapped_column, relationship
+ 
+ from ..database import Base
+@@ -108,6 +108,28 @@
+     kasir: Mapped["Pengguna"] = relationship()
+ 
+ 
++class SampelLatih(Base):
++    __tablename__ = "sampel_latih"
++    __table_args__ = (
++        Index("ix_sampel_latih_produk_split", "produk_id", "split"),
++        Index("ix_sampel_latih_produk_capture", "produk_id", "capture_group"),
++    )
++
++    id: Mapped[int] = mapped_column(primary_key=True)
++    produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
++    foto_path: Mapped[str] = mapped_column(String(255))
++    capture_group: Mapped[str] = mapped_column(String(64))
++    kotak_x1: Mapped[float] = mapped_column(Float)
++    kotak_y1: Mapped[float] = mapped_column(Float)
++    kotak_x2: Mapped[float] = mapped_column(Float)
++    kotak_y2: Mapped[float] = mapped_column(Float)
++    split: Mapped[str] = mapped_column(String(5))
++    label_status: Mapped[str] = mapped_column(String(10), default="valid")
++    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
++
++    produk: Mapped["Produk"] = relationship()
++
++
+ class PergerakanStok(Base):
+     __tablename__ = "pergerakan_stok"
+ 
+--- backend/app/routers/deteksi.py
++++ backend/app/routers/deteksi.py
+@@ -1,7 +1,11 @@
++from pathlib import Path, PurePosixPath
++
+ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
++from fastapi.responses import FileResponse
+ from sqlalchemy import select
+ from sqlalchemy.orm import Session
+ 
++from .. import config
+ from ..database import get_db
+ from ..deps import hanya_admin, pengguna_aktif
+ from ..models import Pengguna, Produk, RiwayatDeteksi
+@@ -13,17 +17,32 @@
+ 
+ @router.post("")
+ async def deteksi(foto: UploadFile = File(...), simpan: bool = True, u: Pengguna = Depends(pengguna_aktif), db: Session = Depends(get_db)):
+-    data = await foto.read()
++    data = await foto.read(config.MAKS_UKURAN_FOTO + 1)
+     return svc.proses(db, u, data, foto.content_type or "", simpan)
+ 
+ 
+ @router.get("/riwayat")
+ def riwayat(limit: int = 50, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+     baris = db.scalars(select(RiwayatDeteksi).order_by(RiwayatDeteksi.id.desc()).limit(min(limit, 200))).all()
+-    return [{"id": r.id, "waktu": r.waktu.isoformat(timespec="seconds"), "foto": r.foto, "mode": r.mode,
++    return [{"id": r.id, "waktu": r.waktu.isoformat(timespec="seconds"), "foto": f"/api/deteksi/{r.id}/foto", "mode": r.mode,
+              "jumlah_kotak": len(r.hasil_deteksi or []), "transaksi_id": r.transaksi_id,
+              "waktu_proses_ms": r.waktu_proses_ms, "dipakai_latih": r.dipakai_latih,
+              "dikoreksi": r.hasil_akhir is not None, "hasil_akhir": r.hasil_akhir} for r in baris]
++
++
++@router.get("/{rid}/foto")
++def foto_deteksi(rid: int, u: Pengguna = Depends(pengguna_aktif), db: Session = Depends(get_db)):
++    riwayat = db.get(RiwayatDeteksi, rid)
++    if not riwayat or (u.peran != "admin" and riwayat.kasir_id != u.id):
++        raise HTTPException(404, "Riwayat deteksi tidak ditemukan")
++
++    lokasi = PurePosixPath(riwayat.foto)
++    if lokasi.parent != PurePosixPath("/uploads/deteksi") or lokasi.name in ("", ".", ".."):
++        raise HTTPException(404, "Foto deteksi tidak ditemukan")
++    path = config.UPLOAD_DIR / "deteksi" / lokasi.name
++    if not path.is_file():
++        raise HTTPException(404, "Foto deteksi tidak ditemukan")
++    return FileResponse(path)
+ 
+ 
+ @router.patch("/{rid}/tandai")
+--- backend/app/routers/model.py
++++ backend/app/routers/model.py
+@@ -1,8 +1,19 @@
+-from fastapi import APIRouter, Depends
++import json
++import re
++import uuid
++from pathlib import Path
++from typing import Optional
++
++from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
++from fastapi.responses import FileResponse
++from sqlalchemy.orm import Session
+ 
+ from .. import config
+-from ..deps import pengguna_aktif
+-from ..models import Pengguna
++from ..database import get_db
++from ..deps import hanya_admin, pengguna_aktif
++from ..models import Pengguna, Produk, SampelLatih
++from ..schemas import KotakLatih
++from ..services.training_data import kesiapan_dataset, simpan_sampel
+ 
+ router = APIRouter(prefix="/api/model", tags=["model"])
+ 
+@@ -11,3 +22,47 @@
+ def status(u: Pengguna = Depends(pengguna_aktif)):
+     return {"mode": config.DETEKSI_MODE, "model_ada": config.MODEL_PATH.exists(),
+             "ambang_terima": config.AMBANG_TERIMA, "ambang_ragu": config.AMBANG_RAGU}
++
++
++@router.post("/sampel", status_code=201)
++async def unggah_sampel(
++    foto: UploadFile = File(...),
++    produk_id: int = Form(...),
++    kotak: str = Form(...),
++    capture_group: Optional[str] = Form(default=None),
++    u: Pengguna = Depends(hanya_admin),
++    db: Session = Depends(get_db),
++):
++    try:
++        kotak_data = KotakLatih.model_validate({"kotak": json.loads(kotak)})
++    except (ValueError, TypeError) as exc:
++        raise HTTPException(422, "Kotak harus berisi empat koordinat ternormalisasi yang valid") from exc
++
++    if capture_group is not None and (
++        not capture_group or len(capture_group) > 64 or not re.fullmatch(r"[A-Za-z0-9_-]+", capture_group)
++    ):
++        raise HTTPException(422, "capture_group hanya boleh berisi huruf, angka, garis bawah, dan tanda hubung (maksimal 64)")
++    capture_group = capture_group or uuid.uuid4().hex
++
++    produk = db.get(Produk, produk_id)
++    if not produk or not produk.aktif:
++        raise HTTPException(404, "Produk tidak ditemukan atau nonaktif")
++
++    data = await foto.read(config.MAKS_UKURAN_FOTO + 1)
++    return simpan_sampel(db, produk, data, foto.content_type or "", kotak_data.kotak, capture_group)
++
++
++@router.get("/dataset")
++def dataset(u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
++    return kesiapan_dataset(db)
++
++
++@router.get("/sampel/{sampel_id}/foto")
++def foto_sampel(sampel_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
++    sample = db.get(SampelLatih, sampel_id)
++    if not sample or Path(sample.foto_path).name != sample.foto_path:
++        raise HTTPException(404, "Foto sampel tidak ditemukan")
++    path = config.FOTO_LATIH_DIR / sample.foto_path
++    if not path.is_file():
++        raise HTTPException(404, "Foto sampel tidak ditemukan")
++    return FileResponse(path)
+--- backend/app/schemas/__init__.py
++++ backend/app/schemas/__init__.py
+@@ -1,7 +1,8 @@
+ """Bentuk data masuk (permintaan) untuk API."""
++import math
+ from typing import Literal, Optional
+ 
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, model_validator
+ 
+ 
+ class LoginIn(BaseModel):
+@@ -87,3 +88,24 @@
+ class SinkronIn(BaseModel):
+     sesi: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+     item: list[ItemKeranjang] = Field(default_factory=list, max_length=100)
++
++
++class KotakLatih(BaseModel):
++    kotak: list[float] = Field(min_length=4, max_length=4)
++
++    @model_validator(mode="before")
++    @classmethod
++    def bukan_boolean(cls, data):
++        kotak = data.get("kotak") if isinstance(data, dict) else None
++        if isinstance(kotak, list) and any(isinstance(value, bool) for value in kotak):
++            raise ValueError("Koordinat kotak harus berupa angka")
++        return data
++
++    @model_validator(mode="after")
++    def validasi_kotak(self):
++        x1, y1, x2, y2 = self.kotak
++        if not all(math.isfinite(value) and 0 <= value <= 1 for value in self.kotak):
++            raise ValueError("Koordinat kotak harus berada dalam rentang 0 sampai 1")
++        if x1 >= x2 or y1 >= y2:
++            raise ValueError("Kotak harus memiliki lebar dan tinggi lebih dari nol")
++        return self
+--- backend/app/services/deteksi.py
++++ backend/app/services/deteksi.py
+@@ -65,5 +65,5 @@
+                        hasil_deteksi=mentah, waktu_proses_ms=ms)
+     db.add(r)
+     db.commit()
+-    return {"riwayat_id": r.id, "mode": detektor.mode, "foto": r.foto, "lebar": lebar, "tinggi": tinggi,
++    return {"riwayat_id": r.id, "mode": detektor.mode, "foto": f"/api/deteksi/{r.id}/foto", "lebar": lebar, "tinggi": tinggi,
+             "waktu_proses_ms": ms, "kotak": kotak, "item": item, "kelas_tak_dikenal": sorted(set(tak_dikenal))}
+--- /dev/null
++++ backend/app/services/training_data.py
+@@ -0,0 +1,137 @@
++import io
++import uuid
++import warnings
++from collections import Counter
++
++from fastapi import HTTPException
++from PIL import Image
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from .. import config
++from ..models import Produk, SampelLatih
++
++_FORMAT = {"image/jpeg": ("JPEG", ".jpg"), "image/png": ("PNG", ".png"), "image/webp": ("WEBP", ".webp")}
++_SPLIT_TARGET = {"train": 0.7, "val": 0.2, "test": 0.1}
++
++
++def _format_foto(data: bytes, content_type: str) -> str:
++    if content_type not in _FORMAT:
++        raise HTTPException(415, "Format foto harus JPG, PNG, atau WebP")
++    if not data:
++        raise HTTPException(400, "Foto tidak boleh kosong")
++    if len(data) > config.MAKS_UKURAN_FOTO:
++        raise HTTPException(413, "Ukuran foto melebihi 8 MB")
++
++    expected_format, extension = _FORMAT[content_type]
++    try:
++        with warnings.catch_warnings():
++            warnings.simplefilter("error", Image.DecompressionBombWarning)
++            with Image.open(io.BytesIO(data)) as image:
++                if image.format != expected_format:
++                    raise ValueError("Format berkas tidak sesuai")
++                image.verify()
++            with Image.open(io.BytesIO(data)) as image:
++                image.load()
++    except Exception as exc:
++        raise HTTPException(400, "Berkas foto tidak valid") from exc
++    return extension
++
++
++def _split_untuk(db: Session, produk_id: int, capture_group: str) -> str:
++    sudah_ada = db.scalar(
++        select(SampelLatih.split).where(
++            SampelLatih.produk_id == produk_id,
++            SampelLatih.capture_group == capture_group,
++        ).limit(1)
++    )
++    if sudah_ada:
++        return sudah_ada
++
++    jumlah = dict(db.execute(
++        select(SampelLatih.split, func.count(func.distinct(SampelLatih.capture_group)))
++        .where(SampelLatih.produk_id == produk_id)
++        .group_by(SampelLatih.split)
++    ).all())
++    return min(_SPLIT_TARGET, key=lambda nama: jumlah.get(nama, 0) / _SPLIT_TARGET[nama])
++
++
++def simpan_sampel(db: Session, produk: Produk, data: bytes, content_type: str,
++                  kotak: list[float], capture_group: str) -> dict:
++    extension = _format_foto(data, content_type)
++    nama = f"{uuid.uuid4().hex}{extension}"
++    path = config.FOTO_LATIH_DIR / nama
++    try:
++        split = _split_untuk(db, produk.id, capture_group)
++        path.write_bytes(data)
++        sample = SampelLatih(
++            produk_id=produk.id,
++            foto_path=nama,
++            capture_group=capture_group,
++            kotak_x1=kotak[0],
++            kotak_y1=kotak[1],
++            kotak_x2=kotak[2],
++            kotak_y2=kotak[3],
++            split=split,
++            label_status="valid",
++        )
++        db.add(sample)
++        db.commit()
++    except Exception as exc:
++        db.rollback()
++        try:
++            path.unlink(missing_ok=True)
++        except OSError:
++            pass
++        raise HTTPException(500, "Sampel gagal disimpan") from exc
++
++    return {
++        "id": sample.id,
++        "produk_id": sample.produk_id,
++        "foto": f"/api/model/sampel/{sample.id}/foto",
++        "capture_group": sample.capture_group,
++        "kotak": kotak,
++        "split": sample.split,
++        "label_status": sample.label_status,
++    }
++
++
++def kesiapan_dataset(db: Session) -> dict:
++    rows = db.execute(
++        select(SampelLatih, Produk)
++        .join(Produk, SampelLatih.produk_id == Produk.id)
++        .where(Produk.aktif.is_(True))
++        .order_by(Produk.id, SampelLatih.id)
++    ).all()
++    per_produk: dict[int, dict] = {}
++    for sample, product in rows:
++        item = per_produk.setdefault(product.id, {
++            "produk_id": product.id,
++            "nama_kelas": product.nama_kelas,
++            "jumlah_sampel": 0,
++            "jumlah_berlabel": 0,
++            "split": Counter(train=0, val=0, test=0),
++        })
++        item["jumlah_sampel"] += 1
++        if sample.label_status == "valid":
++            item["jumlah_berlabel"] += 1
++            item["split"][sample.split] += 1
++
++    classes, warnings_ = [], []
++    for item in per_produk.values():
++        class_warnings = []
++        if item["jumlah_berlabel"] == 0:
++            class_warnings.append("Belum ada sampel berlabel yang valid.")
++        if item["split"]["test"] == 0:
++            class_warnings.append("Belum ada sampel pada split test.")
++        item["split"] = dict(item["split"])
++        item["peringatan"] = class_warnings
++        classes.append(item)
++        warnings_.extend(
++            {"produk_id": item["produk_id"], "nama_kelas": item["nama_kelas"], "pesan": warning}
++            for warning in class_warnings
++        )
++
++    if not classes:
++        warnings_.append({"pesan": "Belum ada sampel untuk dataset."})
++    return {"siap": bool(classes) and not warnings_, "kelas": classes, "peringatan": warnings_}
+--- /dev/null
++++ backend/tests/test_training_data.py
+@@ -0,0 +1,186 @@
++import io
++import json
++
++import pytest
++from fastapi import HTTPException
++from PIL import Image
++from sqlalchemy import select
++
++from app import config
++from app.database import SessionLocal
++from app.models import Produk, RiwayatDeteksi, SampelLatih
++from app.services.training_data import simpan_sampel
++
++
++def foto():
++    buffer = io.BytesIO()
++    Image.new("RGB", (64, 48), (210, 140, 70)).save(buffer, "JPEG")
++    return buffer.getvalue()
++
++
++def produk_baru(client, admin, kelas):
++    response = client.post(
++        "/api/produk",
++        headers=admin,
++        json={"nama": kelas, "nama_kelas": kelas, "harga": 1000, "stok": 5},
++    )
++    assert response.status_code == 201, response.text
++    return response.json()
++
++
++def unggah_sampel(client, headers, produk_id, content=None, box=(0.1, 0.1, 0.9, 0.9), capture_group=None,
++                  content_type="image/jpeg"):
++    data = {"foto": ("sample.jpg", content if content is not None else foto(), content_type),
++            "produk_id": (None, str(produk_id)),
++            "kotak": (None, json.dumps(box))}
++    if capture_group is not None:
++        data["capture_group"] = (None, capture_group)
++    return client.post("/api/model/sampel", headers=headers, files=data)
++
++
++def test_sample_requires_admin(client, admin, kasir):
++    product = produk_baru(client, admin, "training_auth")
++    image = foto()
++    payload = {"foto": ("sample.jpg", image, "image/jpeg"),
++               "produk_id": (None, str(product["id"])),
++               "kotak": (None, json.dumps([0.1, 0.1, 0.9, 0.9]))}
++
++    assert client.post("/api/model/sampel", files=payload).status_code == 401
++    assert client.post("/api/model/sampel", headers=kasir, files=payload).status_code == 403
++    response = client.post("/api/model/sampel", headers=admin, files=payload)
++
++    assert response.status_code == 201, response.text
++    assert response.json()["produk_id"] == product["id"]
++    assert response.json()["kotak"] == [0.1, 0.1, 0.9, 0.9]
++    photo_url = response.json()["foto"]
++    assert client.get(photo_url).status_code == 401
++    assert client.get(photo_url, headers=kasir).status_code == 403
++    photo = client.get(photo_url, headers=admin)
++    assert photo.status_code == 200 and photo.content == image
++
++
++def test_sample_rejects_invalid_image_and_box(client, admin):
++    product = produk_baru(client, admin, "training_invalid")
++    before = set(config.FOTO_LATIH_DIR.iterdir())
++    invalid_images = (
++        (b"not an image", "image/jpeg"),
++        (foto(), "text/plain"),
++        (foto(), "image/png"),
++    )
++    for data, content_type in invalid_images:
++        assert unggah_sampel(client, admin, product["id"], data, content_type=content_type).status_code in (400, 415)
++
++    for box in ([0.1, 0.2, 0.9], [0.7, 0.1, 0.2, 0.9], [0, 0, 1, 1.1],
++                [0.1, 0.1, 0.1, 0.9], [0.1, 0.1, float("nan"), 0.9]):
++        assert unggah_sampel(client, admin, product["id"], box=box).status_code == 422
++
++    dataset = client.get("/api/model/dataset", headers=admin).json()
++    assert all(item["produk_id"] != product["id"] for item in dataset["kelas"])
++    assert set(config.FOTO_LATIH_DIR.iterdir()) == before
++
++
++def test_sample_rejects_oversize_or_inactive_product(client, admin):
++    product = produk_baru(client, admin, "training_inactive")
++    too_large = b"x" * (8 * 1024 * 1024 + 1)
++    before = set(config.FOTO_LATIH_DIR.iterdir())
++
++    assert unggah_sampel(client, admin, product["id"], too_large).status_code == 413
++    client.delete(f"/api/produk/{product['id']}", headers=admin)
++    assert unggah_sampel(client, admin, product["id"]).status_code == 404
++
++    dataset = client.get("/api/model/dataset", headers=admin).json()
++    assert all(item["produk_id"] != product["id"] for item in dataset["kelas"])
++    assert set(config.FOTO_LATIH_DIR.iterdir()) == before
++
++
++def test_sample_database_error_is_not_reported_as_success(client, admin, monkeypatch):
++    product_data = produk_baru(client, admin, "training_db_error")
++    before = set(config.FOTO_LATIH_DIR.iterdir())
++    with SessionLocal() as db:
++        product = db.get(Produk, product_data["id"])
++
++        def database_error(*args, **kwargs):
++            raise RuntimeError("database unavailable")
++
++        monkeypatch.setattr(db, "scalar", database_error)
++        with pytest.raises(HTTPException) as error:
++            simpan_sampel(db, product, foto(), "image/jpeg", [0.1, 0.1, 0.9, 0.9], "database-error")
++
++    assert error.value.status_code == 500
++    assert set(config.FOTO_LATIH_DIR.iterdir()) == before
++
++
++def test_dataset_readiness_counts_labels_by_class(client, admin):
++    first = produk_baru(client, admin, "training_ready_one")
++    second = produk_baru(client, admin, "training_ready_two")
++    for index in range(3):
++        response = unggah_sampel(
++            client, admin, first["id"], capture_group=f"burst-one-{index}"
++        )
++        assert response.status_code == 201, response.text
++    unggah_sampel(client, admin, second["id"], capture_group="burst-two-0")
++
++    dataset = client.get("/api/model/dataset", headers=admin)
++
++    assert dataset.status_code == 200
++    by_id = {item["produk_id"]: item for item in dataset.json()["kelas"]}
++    assert by_id[first["id"]]["jumlah_berlabel"] == 3
++    assert by_id[first["id"]]["split"] == {"train": 1, "val": 1, "test": 1}
++    assert by_id[first["id"]]["peringatan"] == []
++    assert by_id[second["id"]]["jumlah_berlabel"] == 1
++    assert by_id[second["id"]]["split"]["test"] == 0
++    assert by_id[second["id"]]["peringatan"]
++    assert dataset.json()["siap"] is False
++    assert dataset.json()["peringatan"]
++
++
++def test_dataset_readiness_requires_a_valid_test_sample(client, admin):
++    product = produk_baru(client, admin, "training_invalid_test")
++    for index in range(3):
++        response = unggah_sampel(
++            client, admin, product["id"], capture_group=f"invalid-test-{index}"
++        )
++        assert response.status_code == 201, response.text
++
++    with SessionLocal() as db:
++        test_sample = db.scalar(select(SampelLatih).where(
++            SampelLatih.produk_id == product["id"],
++            SampelLatih.split == "test",
++        ))
++        test_sample.label_status = "invalid"
++        db.commit()
++
++    dataset = client.get("/api/model/dataset", headers=admin).json()
++    item = next(item for item in dataset["kelas"] if item["produk_id"] == product["id"])
++    assert item["jumlah_sampel"] == 3
++    assert item["jumlah_berlabel"] == 2
++    assert item["split"]["test"] == 0
++    assert item["peringatan"]
++    assert dataset["siap"] is False
++
++
++def test_detection_photo_requires_owner_or_admin(client, admin, kasir):
++    client.post(
++        "/api/pengguna",
++        headers=admin,
++        json={"nama": "Kasir Lain", "nama_pengguna": "training_other_cashier", "kata_sandi": "rahasia1"},
++    ).json()
++    other = client.post(
++        "/api/auth/login",
++        json={"nama_pengguna": "training_other_cashier", "kata_sandi": "rahasia1"},
++    ).json()
++    other_headers = {"Authorization": f"Bearer {other['token']}"}
++
++    detection = client.post(
++        "/api/deteksi", headers=kasir, files={"foto": ("tray.jpg", foto(), "image/jpeg")}
++    ).json()
++    photo_url = detection["foto"]
++
++    assert photo_url == f"/api/deteksi/{detection['riwayat_id']}/foto"
++    assert client.get(photo_url).status_code == 401
++    assert client.get(photo_url, headers=other_headers).status_code == 404
++    assert client.get(photo_url, headers=kasir).status_code == 200
++    assert client.get(photo_url, headers=admin).status_code == 200
++    with SessionLocal() as db:
++        stored_photo = db.get(RiwayatDeteksi, detection["riwayat_id"]).foto
++    assert client.get(stored_photo).status_code == 404
+--- frontend/src/staff/Deteksi.jsx
++++ frontend/src/staff/Deteksi.jsx
+@@ -9,6 +9,8 @@
+   const [koreksi, setKoreksi] = useState(null);
+   const [produk, setProduk] = useState([]);
+   const [itemKoreksi, setItemKoreksi] = useState([]);
++  const [foto, setFoto] = useState(null);
++  useEffect(() => () => { if (foto) URL.revokeObjectURL(foto); }, [foto]);
+   const muat = useCallback(() => {
+     api.get("/api/deteksi/riwayat?limit=100").then(setDaftar).catch((e) => setGalat(e.message));
+     api.get("/api/model/status").then(setStatus).catch(() => {});
+@@ -18,6 +20,10 @@
+ 
+   async function tandai(r) {
+     try { await api.patch(`/api/deteksi/${r.id}/tandai`, { dipakai_latih: !r.dipakai_latih }); muat(); } catch (e) { setGalat(e.message); }
++  }
++
++  async function lihatFoto(r) {
++    try { setFoto(URL.createObjectURL(await api.unduh(r.foto))); } catch (e) { setGalat(e.message); }
+   }
+ 
+   function bukaKoreksi(r) {
+@@ -63,7 +69,7 @@
+             {daftar.map((r) => (
+               <tr key={r.id}>
+                 <td>{tgl(r.waktu)}</td>
+-                <td><a href={r.foto} target="_blank" rel="noreferrer">Lihat</a></td>
++                <td><button className="tautan" onClick={() => lihatFoto(r)}>Lihat</button></td>
+                 <td>{r.mode}</td><td className="kn">{r.jumlah_kotak}</td><td className="kn">{r.waktu_proses_ms} ms</td>
+                 <td>{r.transaksi_id ? `TRX-${String(r.transaksi_id).padStart(3, "0")}` : "-"} {r.dikoreksi && <em className="lencana">Dikoreksi</em>}</td>
+                 <td><button className="tautan" onClick={() => bukaKoreksi(r)}>Koreksi hasil</button></td>
+@@ -94,6 +100,11 @@
+           </div>
+         </Modal>
+       )}
++      {foto && (
++        <Modal judul="Foto deteksi" tutup={() => setFoto(null)} lebar={800}>
++          <img src={foto} alt="Foto deteksi" style={{ display: "block", maxWidth: "100%", maxHeight: "70vh", margin: "auto" }} />
++        </Modal>
++      )}
+     </>
+   );
+ }

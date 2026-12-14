@@ -1,0 +1,496 @@
+# Task 2 snapshot diff (no Git repository)
+--- frontend/src/App.jsx
++++ frontend/src/App.jsx
+@@ -16,6 +16,7 @@
+ import Laporan from "./staff/Laporan";
+ import Pengguna from "./staff/Pengguna";
+ import Deteksi from "./staff/Deteksi";
++import Pelatihan from "./staff/Pelatihan";
+ 
+ function Wajib({ admin = false }) {
+   const { pengguna, memuat } = useAuth();
+@@ -52,6 +53,7 @@
+             <Route path="dashboard" element={<Dashboard />} />
+             <Route path="laporan" element={<Laporan />} />
+             <Route path="deteksi" element={<Deteksi />} />
++            <Route path="pelatihan" element={<Pelatihan />} />
+             <Route path="pengguna" element={<Pengguna />} />
+           </Route>
+         </Route>
+--- /dev/null
++++ frontend/src/components/LabelKotak.jsx
+@@ -0,0 +1,121 @@
++import { useRef, useState } from "react";
++
++const BATAS = 0.02;
++const batasi = (nilai) => Math.min(1, Math.max(0, nilai));
++
++export default function LabelKotak({ src, alt, kotak, onChange }) {
++  const [drag, setDrag] = useState(null);
++  const areaRef = useRef(null);
++
++  function titik(e) {
++    const area = areaRef.current.getBoundingClientRect();
++    return {
++      x: batasi((e.clientX - area.left) / area.width),
++      y: batasi((e.clientY - area.top) / area.height),
++    };
++  }
++
++  function mulai(e) {
++    if (e.button !== 0 && e.pointerType !== "touch") return;
++    e.preventDefault();
++    e.currentTarget.setPointerCapture(e.pointerId);
++    const sudut = e.target.dataset.sudut;
++    if (sudut !== undefined && kotak) {
++      setDrag({ jenis: "sudut", sudut: Number(sudut) });
++      return;
++    }
++    const awal = titik(e);
++    setDrag({ jenis: "gambar", awal });
++    onChange([awal.x, awal.y, awal.x, awal.y]);
++  }
++
++  function gerak(e) {
++    if (!drag) return;
++    const { x, y } = titik(e);
++    if (drag.jenis === "gambar") {
++      onChange([
++        Math.min(drag.awal.x, x),
++        Math.min(drag.awal.y, y),
++        Math.max(drag.awal.x, x),
++        Math.max(drag.awal.y, y),
++      ]);
++      return;
++    }
++
++    const [x1, y1, x2, y2] = kotak;
++    const batasSudut = [
++      [Math.min(x, x2 - BATAS), Math.min(y, y2 - BATAS)],
++      [Math.max(x, x1 + BATAS), Math.min(y, y2 - BATAS)],
++      [Math.max(x, x1 + BATAS), Math.max(y, y1 + BATAS)],
++      [Math.min(x, x2 - BATAS), Math.max(y, y1 + BATAS)],
++    ][drag.sudut];
++    if (drag.sudut === 0) onChange([batasSudut[0], batasSudut[1], x2, y2]);
++    if (drag.sudut === 1) onChange([x1, batasSudut[1], batasSudut[0], y2]);
++    if (drag.sudut === 2) onChange([x1, y1, batasSudut[0], batasSudut[1]]);
++    if (drag.sudut === 3) onChange([batasSudut[0], y1, x2, batasSudut[1]]);
++  }
++
++  function ubahKoordinat(index, nilai) {
++    const next = [...kotak];
++    const min = index < 2 ? 0 : next[index - 2] + BATAS;
++    const max = index < 2 ? next[index + 2] - BATAS : 1;
++    next[index] = Math.min(max, Math.max(min, Number(nilai)));
++    onChange(next);
++  }
++
++  const valid = kotak && kotak[2] - kotak[0] >= BATAS && kotak[3] - kotak[1] >= BATAS;
++  const sudut = kotak ? [[kotak[0], kotak[1]], [kotak[2], kotak[1]], [kotak[2], kotak[3]], [kotak[0], kotak[3]]] : [];
++
++  return (
++    <div>
++      <p className="redup label-petunjuk">Tarik pada foto untuk menggambar kotak. Geser titik sudut atau ubah koordinat untuk menyesuaikannya.</p>
++      <div className="label-area">
++        <img src={src} alt={alt} />
++        <svg
++          ref={areaRef}
++          viewBox="0 0 1 1"
++          preserveAspectRatio="none"
++          aria-label="Area anotasi foto"
++          onPointerDown={mulai}
++          onPointerMove={gerak}
++          onPointerUp={() => setDrag(null)}
++          onPointerCancel={() => setDrag(null)}
++        >
++          {kotak && (
++            <>
++              <rect
++                x={kotak[0]}
++                y={kotak[1]}
++                width={kotak[2] - kotak[0]}
++                height={kotak[3] - kotak[1]}
++                className="label-kotak"
++              />
++              {sudut.map(([x, y], i) => (
++                <circle key={i} cx={x} cy={y} r=".018" data-sudut={i} className="label-sudut" />
++              ))}
++            </>
++          )}
++        </svg>
++      </div>
++      {kotak && (
++        <div className="label-koordinat">
++          {["X kiri", "Y atas", "X kanan", "Y bawah"].map((nama, index) => (
++            <label key={nama}>{nama}
++              <input
++                className="isian"
++                type="number"
++                min="0"
++                max="1"
++                step="0.01"
++                value={kotak[index].toFixed(3)}
++                onChange={(e) => ubahKoordinat(index, e.target.value)}
++                aria-label={nama}
++              />
++            </label>
++          ))}
++          {!valid && <small className="negatif">Kotak harus memiliki lebar dan tinggi yang cukup.</small>}
++        </div>
++      )}
++    </div>
++  );
++}
+--- frontend/src/staff/Layout.jsx
++++ frontend/src/staff/Layout.jsx
+@@ -12,7 +12,7 @@
+     ["produk", "Produk", <IkonKotak key="p" ukuran={18} />],
+     ["stok", "Stok", <IkonStok key="s" />],
+     ["transaksi", "Transaksi", <IkonStruk key="t" />],
+-    ...(admin ? [["laporan", "Laporan", <IkonGrafik key="l" />], ["deteksi", "Deteksi", <IkonPindai key="x" ukuran={18} />], ["pengguna", "Pengguna", <IkonPengguna key="u" />]] : []),
++    ...(admin ? [["laporan", "Laporan", <IkonGrafik key="l" />], ["deteksi", "Deteksi", <IkonPindai key="x" ukuran={18} />], ["pelatihan", "Pelatihan", <IkonPindai key="training" ukuran={18} />], ["pengguna", "Pengguna", <IkonPengguna key="u" />]] : []),
+   ];
+   return (
+     <div className="staff">
+--- /dev/null
++++ frontend/src/staff/Pelatihan.jsx
+@@ -0,0 +1,294 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { api } from "../api";
++import LabelKotak from "../components/LabelKotak";
++import { Galat } from "../components/Umum";
++
++const MAKS_FOTO = 8 * 1024 * 1024;
++const TIPE_FOTO = ["image/jpeg", "image/png", "image/webp"];
++
++function grupBaru() {
++  return globalThis.crypto?.randomUUID?.() || `capture-${Date.now()}-${Math.random().toString(36).slice(2)}`;
++}
++
++export default function Pelatihan() {
++  const [produk, setProduk] = useState([]);
++  const [produkId, setProdukId] = useState("");
++  const [group, setGroup] = useState(grupBaru);
++  const [frame, setFrame] = useState(null);
++  const [kotak, setKotak] = useState(null);
++  const [sampelSesi, setSampelSesi] = useState([]);
++  const [dataset, setDataset] = useState(null);
++  const [galatProduk, setGalatProduk] = useState("");
++  const [galatDataset, setGalatDataset] = useState("");
++  const [galatFrame, setGalatFrame] = useState("");
++  const [galatSimpan, setGalatSimpan] = useState("");
++  const [berhasil, setBerhasil] = useState("");
++  const [kameraAktif, setKameraAktif] = useState(false);
++  const [kameraMemuat, setKameraMemuat] = useState(false);
++  const [galatKamera, setGalatKamera] = useState("");
++  const [menyimpan, setMenyimpan] = useState(false);
++  const videoRef = useRef(null);
++  const canvasRef = useRef(null);
++  const streamRef = useRef(null);
++
++  const muatDataset = useCallback(async () => {
++    try {
++      setDataset(await api.get("/api/model/dataset"));
++      setGalatDataset("");
++    } catch (e) {
++      setGalatDataset(e.message);
++    }
++  }, []);
++
++  useEffect(() => {
++    let aktif = true;
++    api.get("/api/produk?semua=true")
++      .then((daftar) => { if (aktif) setProduk(daftar.filter((p) => p.aktif)); })
++      .catch((e) => { if (aktif) setGalatProduk(e.message); });
++    muatDataset();
++    return () => {
++      aktif = false;
++      streamRef.current?.getTracks().forEach((track) => track.stop());
++      streamRef.current = null;
++    };
++  }, [muatDataset]);
++
++  useEffect(() => {
++    if (!frame?.url) return undefined;
++    return () => URL.revokeObjectURL(frame.url);
++  }, [frame]);
++
++  async function aktifkanKamera() {
++    setGalatKamera("");
++    if (!navigator.mediaDevices?.getUserMedia) {
++      setGalatKamera("Kamera tidak tersedia di peramban ini. Unggah foto sebagai gantinya.");
++      return;
++    }
++    setKameraMemuat(true);
++    try {
++      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
++      streamRef.current = stream;
++      videoRef.current.srcObject = stream;
++      await videoRef.current.play();
++      setKameraAktif(true);
++    } catch (e) {
++      streamRef.current?.getTracks().forEach((track) => track.stop());
++      streamRef.current = null;
++      setGalatKamera(
++        e.name === "NotAllowedError" || e.name === "PermissionDeniedError"
++          ? "Izin kamera ditolak. Izinkan kamera di pengaturan peramban atau unggah foto secara manual."
++          : "Kamera tidak dapat dibuka. Periksa izin dan sambungan kamera, atau unggah foto secara manual."
++      );
++    } finally {
++      setKameraMemuat(false);
++    }
++  }
++
++  function hentikanKamera() {
++    streamRef.current?.getTracks().forEach((track) => track.stop());
++    streamRef.current = null;
++    if (videoRef.current) videoRef.current.srcObject = null;
++    setKameraAktif(false);
++  }
++
++  function pilihProduk(e) {
++    const id = e.target.value;
++    if (id === produkId) return;
++    setProdukId(id);
++    setGroup(grupBaru());
++    setSampelSesi([]);
++    setBerhasil("");
++  }
++
++  function pilihFrame(blob, nama) {
++    setFrame({ blob, nama, url: URL.createObjectURL(blob) });
++    setKotak(null);
++    setGalatFrame("");
++    setGalatSimpan("");
++    setBerhasil("");
++  }
++
++  function ambilFrame() {
++    const video = videoRef.current;
++    const canvas = canvasRef.current;
++    if (!video?.videoWidth || !canvas) {
++      setGalatFrame("Kamera belum menampilkan gambar. Tunggu sebentar lalu coba lagi.");
++      return;
++    }
++    canvas.width = video.videoWidth;
++    canvas.height = video.videoHeight;
++    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
++    canvas.toBlob((blob) => {
++      if (!blob) {
++        setGalatFrame("Foto kamera gagal dibuat. Coba ambil ulang atau unggah foto.");
++        return;
++      }
++      if (blob.size > MAKS_FOTO) {
++        setGalatFrame("Foto melebihi batas 8 MB API. Gunakan foto yang lebih kecil.");
++        return;
++      }
++      pilihFrame(blob, `kamera-${Date.now()}.jpg`);
++    }, "image/jpeg", 0.9);
++  }
++
++  function unggahFrame(e) {
++    const file = e.target.files?.[0];
++    e.target.value = "";
++    if (!file) return;
++    if (!TIPE_FOTO.includes(file.type)) {
++      setGalatFrame("Gunakan foto JPEG, PNG, atau WebP.");
++      return;
++    }
++    if (file.size > MAKS_FOTO) {
++      setGalatFrame("Foto melebihi batas 8 MB API. Pilih foto yang lebih kecil.");
++      return;
++    }
++    pilihFrame(file, file.name);
++  }
++
++  function buangFrame() {
++    setFrame(null);
++    setKotak(null);
++    setGalatFrame("");
++    setGalatSimpan("");
++    setBerhasil("");
++  }
++
++  function sesiBaru() {
++    setGroup(grupBaru());
++    setSampelSesi([]);
++    setBerhasil("");
++  }
++
++  async function simpanSampel() {
++    if (!produkId || !frame || !kotak || kotak[2] - kotak[0] < 0.02 || kotak[3] - kotak[1] < 0.02) {
++      setGalatSimpan("Pilih produk, foto, dan gambar kotak valid sebelum menyimpan.");
++      return;
++    }
++    setMenyimpan(true);
++    setGalatSimpan("");
++    setBerhasil("");
++    const form = new FormData();
++    form.append("foto", frame.blob, frame.nama);
++    form.append("produk_id", produkId);
++    form.append("kotak", JSON.stringify(kotak));
++    form.append("capture_group", group);
++    try {
++      const hasil = await api.unggah("/api/model/sampel", form);
++      setSampelSesi((daftar) => [hasil, ...daftar]);
++      setBerhasil(`Sampel #${hasil.id} tersimpan pada split ${hasil.split}.`);
++      setFrame(null);
++      setKotak(null);
++      await muatDataset();
++    } catch (e) {
++      setGalatSimpan(`Sampel gagal disimpan: ${e.message}`);
++    } finally {
++      setMenyimpan(false);
++    }
++  }
++
++  const kelasAktif = dataset?.kelas?.find((item) => item.produk_id === Number(produkId));
++  const kotakValid = kotak && kotak[2] - kotak[0] >= 0.02 && kotak[3] - kotak[1] >= 0.02;
++
++  return (
++    <>
++      <div className="judul-baris"><h2>Pelatihan Kamera</h2></div>
++      <p className="redup">Pilih satu produk, ambil atau unggah foto, lalu tandai kotak produk sebelum menyimpan sebagai sampel.</p>
++      <Galat pesan={galatProduk} />
++
++      <section className="kartu pelatihan-pilihan" aria-label="Sesi pengambilan sampel">
++        <label>Produk
++          <select className="isian" value={produkId} onChange={pilihProduk} disabled={Boolean(frame) || menyimpan} aria-label="Pilih produk untuk sampel">
++            <option value="">Pilih produk aktif</option>
++            {produk.map((p) => <option key={p.id} value={p.id}>{p.nama} ({p.nama_kelas})</option>)}
++          </select>
++        </label>
++        <div className="pelatihan-sesi">
++          <span>Grup pengambilan: <code>{group}</code></span>
++          <button type="button" className="tombol tipis kecil" onClick={sesiBaru} disabled={!produkId || Boolean(frame) || menyimpan}>
++            Mulai sesi baru
++          </button>
++        </div>
++        {produk.length === 0 && !galatProduk && <p className="redup">Belum ada produk aktif untuk didaftarkan.</p>}
++        {frame && <small className="redup">Simpan atau buang foto terpilih sebelum mengganti produk atau sesi.</small>}
++      </section>
++
++      <div className="pelatihan-grid">
++        <section className="kartu" aria-label="Kamera dan foto">
++          <h3>Kamera</h3>
++          {galatKamera && <Galat pesan={galatKamera} />}
++          <div className="pelatihan-kamera">
++            <video ref={videoRef} autoPlay muted playsInline aria-label="Pratinjau kamera langsung" />
++            {!kameraAktif && <span>{galatKamera ? "Kamera tidak aktif" : "Kamera belum diaktifkan"}</span>}
++          </div>
++          <div className="pelatihan-aksi">
++            {!kameraAktif
++              ? <button type="button" className="tombol kecil" onClick={aktifkanKamera} disabled={!produkId || kameraMemuat || menyimpan}>
++                {kameraMemuat ? "Meminta izin…" : "Aktifkan kamera"}
++              </button>
++              : <>
++                <button type="button" className="tombol kecil" onClick={ambilFrame} disabled={!produkId || Boolean(frame) || menyimpan}>Ambil foto terpilih</button>
++                <button type="button" className="tombol tipis kecil" onClick={hentikanKamera}>Matikan kamera</button>
++              </>}
++          </div>
++          <div className="pelatihan-upload">
++            <label htmlFor="foto-sampel">Atau unggah foto (JPEG, PNG, WebP; maks. 8 MB)</label>
++            <input id="foto-sampel" className="isian" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
++              onChange={unggahFrame} disabled={!produkId || Boolean(frame) || menyimpan} />
++          </div>
++          <canvas ref={canvasRef} hidden />
++          <Galat pesan={galatFrame} />
++        </section>
++
++        <section className="kartu pelatihan-dataset" aria-label="Kesiapan dataset">
++          <div className="judul-baris">
++            <h3>Kesiapan dataset</h3>
++            {dataset && <span className={`lencana ${dataset.siap ? "dataset-siap" : ""}`}>{dataset.siap ? "Siap" : "Belum siap"}</span>}
++          </div>
++          <Galat pesan={galatDataset} />
++          {!dataset && !galatDataset && <p className="redup">Memuat status dataset…</p>}
++          {dataset && <>
++            <p className="redup">{kelasAktif ? `Kelas ${kelasAktif.nama_kelas}` : "Ringkasan seluruh kelas aktif."}</p>
++            {(kelasAktif ? [kelasAktif] : dataset.kelas).map((item) => (
++              <div className="dataset-kelas" key={item.produk_id}>
++                <b>{item.nama_kelas}</b>
++                <span>{item.jumlah_sampel} foto · {item.jumlah_berlabel} berlabel</span>
++                <small>Train {item.split.train} · Val {item.split.val} · Test {item.split.test}</small>
++              </div>
++            ))}
++            {dataset.kelas.length === 0 && <p className="redup">Belum ada sampel tersimpan.</p>}
++            {(kelasAktif ? kelasAktif.peringatan.map((pesan) => ({ pesan })) : dataset.peringatan).map((warning, index) => (
++              <small className="negatif" key={`${warning.produk_id || "dataset"}-${index}`}>{warning.pesan}</small>
++            ))}
++          </>}
++        </section>
++      </div>
++
++      <section className="kartu pelatihan-frame" aria-label="Foto terpilih dan anotasi">
++        <h3>Foto terpilih dan anotasi</h3>
++        {!frame
++          ? <p className="redup">Belum ada foto terpilih. Foto langsung hanya menjadi sampel setelah kotak dikonfirmasi dan disimpan.</p>
++          : <>
++            <LabelKotak key={frame.url} src={frame.url} alt="Pratinjau foto terpilih untuk anotasi" kotak={kotak} onChange={setKotak} />
++            <div className="pelatihan-aksi">
++              <button type="button" className="tombol kecil" onClick={simpanSampel} disabled={!kotakValid || menyimpan}>
++                {menyimpan ? "Menyimpan…" : "Konfirmasi kotak dan simpan"}
++              </button>
++              <button type="button" className="tombol tipis kecil" onClick={buangFrame} disabled={menyimpan}>Buang foto</button>
++            </div>
++          </>}
++        <Galat pesan={galatSimpan} />
++        {berhasil && <p className="pelatihan-berhasil" role="status">{berhasil}</p>}
++      </section>
++
++      <section className="kartu" aria-label="Sampel sesi saat ini">
++        <h3>Sampel tersimpan pada sesi ini ({sampelSesi.length})</h3>
++        {sampelSesi.length === 0
++          ? <p className="redup">Belum ada sampel tersimpan pada grup ini.</p>
++          : <ul className="pelatihan-daftar">{sampelSesi.map((item) => (
++            <li key={item.id}>Sampel #{item.id} · split <b>{item.split}</b> · label {item.label_status}</li>
++          ))}</ul>}
++      </section>
++    </>
++  );
++}
+--- frontend/src/styles.css
++++ frontend/src/styles.css
+@@ -201,6 +201,42 @@
+ .tabel .aksi { text-align: right; white-space: nowrap; } .negatif { color: var(--bahaya); }
+ .tabel code { background: var(--rose-muda); padding: 1px 6px; border-radius: 6px; font-size: 12px; }
+ .kecil-tabel { margin: 8px 0; }
++.pelatihan-pilihan { display: grid; grid-template-columns: minmax(220px, 1fr) 2fr; gap: 14px 22px; align-items: end; }
++.pelatihan-pilihan label, .label-koordinat label { display: flex; flex-direction: column; gap: 6px; font-weight: 500; }
++.pelatihan-sesi { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
++.pelatihan-sesi code { overflow-wrap: anywhere; font-size: 12px; }
++.pelatihan-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, .8fr); gap: 18px; align-items: start; }
++.pelatihan-grid > .kartu { display: flex; flex-direction: column; gap: 12px; }
++.pelatihan-kamera { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; background: #282124; border-radius: 12px; overflow: hidden; color: #fff; }
++.pelatihan-kamera video { display: block; width: 100%; height: 100%; object-fit: contain; }
++.pelatihan-kamera span { position: absolute; color: #fff; background: rgba(40, 33, 36, .72); padding: 7px 12px; border-radius: 8px; }
++.pelatihan-aksi { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
++.pelatihan-upload { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
++.pelatihan-upload label { font-size: 13px; font-weight: 600; }
++.pelatihan-dataset .judul-baris { align-items: flex-start; }
++.pelatihan-dataset .judul-baris h3, .pelatihan-frame h3 { font-size: 16px; }
++.pelatihan-dataset .lencana { margin-left: 0; }
++.dataset-siap { background: #e4f1e2; color: var(--hijau-tua); }
++.dataset-kelas { display: flex; flex-direction: column; gap: 2px; padding: 10px 0; border-top: 1px solid #f2e8e4; }
++.dataset-kelas span, .dataset-kelas small { color: var(--redup); font-size: 12px; }
++.dataset-kelas .negatif { color: var(--bahaya); }
++.pelatihan-frame { display: flex; flex-direction: column; gap: 12px; }
++.label-petunjuk { margin: 0; font-size: 13px; }
++.label-area { position: relative; display: inline-block; max-width: 100%; align-self: flex-start; line-height: 0; }
++.label-area img { display: block; max-width: 100%; max-height: 58vh; width: auto; height: auto; }
++.label-area svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
++.label-kotak { fill: rgba(174, 83, 97, .16); stroke: var(--rose); stroke-width: .006; vector-effect: non-scaling-stroke; }
++.label-sudut { fill: #fff; stroke: var(--rose); stroke-width: .003; vector-effect: non-scaling-stroke; cursor: nwse-resize; }
++.label-koordinat { display: grid; grid-template-columns: repeat(4, minmax(80px, 1fr)); gap: 10px; max-width: 640px; }
++.label-koordinat label { font-size: 12px; }
++.label-koordinat .negatif { grid-column: 1 / -1; }
++.pelatihan-berhasil { color: var(--hijau-tua); font-weight: 600; }
++.pelatihan-daftar { margin: 0; padding-left: 20px; }
++.pelatihan-daftar li + li { margin-top: 5px; }
++@media (max-width: 760px) {
++  .pelatihan-grid, .pelatihan-pilihan { grid-template-columns: 1fr; }
++  .label-koordinat { grid-template-columns: repeat(2, minmax(100px, 1fr)); }
++}
+ .filter { display: flex; gap: 14px; align-items: end; flex-wrap: wrap; padding: 14px 18px; }
+ .filter label { min-width: 150px; }
+ .form { display: flex; flex-direction: column; gap: 12px; }

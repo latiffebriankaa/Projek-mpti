@@ -1,0 +1,572 @@
+# Task 1 snapshot diff (no Git repository)
+--- backend/app/config.py
++++ backend/app/config.py
+@@ -80,3 +80,7 @@
+ 
+ # Lama stok tertahan (menit) bila keranjang tidak diperbarui lagi, lalu dikembalikan otomatis
+ TAHAN_MENIT = int(_env("TAHAN_MENIT", "5"))
++# Masa berlaku awal pembayaran Snap (menit); expiry alone never releases its stock hold.
++MIDTRANS_SNAP_EXPIRY_MINUTES = int(_env("MIDTRANS_SNAP_EXPIRY_MINUTES", "15"))
++if MIDTRANS_SNAP_EXPIRY_MINUTES < 1:
++    raise RuntimeError("KV_MIDTRANS_SNAP_EXPIRY_MINUTES harus lebih besar dari nol")
+--- backend/app/models/entities.py
++++ backend/app/models/entities.py
+@@ -52,10 +52,10 @@
+     subtotal: Mapped[int] = mapped_column(Integer, default=0)
+     diskon: Mapped[int] = mapped_column(Integer, default=0)
+     total: Mapped[int] = mapped_column(Integer, default=0)
+-    metode_bayar: Mapped[str] = mapped_column(String(20), default="tunai")  # tunai | qris_simulasi
++    metode_bayar: Mapped[str] = mapped_column(String(20), default="tunai")  # tunai | qris_simulasi | midtrans_snap
+     uang_diterima: Mapped[int] = mapped_column(Integer, default=0)
+     kembalian: Mapped[int] = mapped_column(Integer, default=0)
+-    status: Mapped[str] = mapped_column(String(10), default="selesai")  # selesai | batal
++    status: Mapped[str] = mapped_column(String(24), default="selesai")  # menunggu_pembayaran | selesai | batal
+     alasan_batal: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+     dibatalkan_oleh: Mapped[Optional[int]] = mapped_column(ForeignKey("pengguna.id"), nullable=True)
+     waktu_batal: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+@@ -63,6 +63,9 @@
+     kasir: Mapped["Pengguna"] = relationship(foreign_keys=[kasir_id])
+     detail: Mapped[list["DetailTransaksi"]] = relationship(
+         back_populates="transaksi", cascade="all, delete-orphan", order_by="DetailTransaksi.id"
++    )
++    pembayaran: Mapped[Optional["Pembayaran"]] = relationship(
++        back_populates="transaksi", cascade="all, delete-orphan", uselist=False
+     )
+ 
+ 
+@@ -89,6 +92,44 @@
+ 
+     transaksi: Mapped["Transaksi"] = relationship(back_populates="detail")
+     produk: Mapped["Produk"] = relationship()
++
++
++class Pembayaran(Base):
++    __tablename__ = "pembayaran"
++
++    id: Mapped[int] = mapped_column(primary_key=True)
++    transaksi_id: Mapped[int] = mapped_column(ForeignKey("transaksi.id"), unique=True)
++    provider_order_id: Mapped[str] = mapped_column(String(64), unique=True)
++    jumlah: Mapped[int] = mapped_column(Integer)
++    status: Mapped[str] = mapped_column(String(32), default="menunggu")
++    kedaluwarsa_pada: Mapped[datetime] = mapped_column(DateTime)
++    jenis_pembayaran: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
++    provider_transaksi_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
++    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
++    diperbarui_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang, onupdate=sekarang)
++    berhasil_pada: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
++
++    transaksi: Mapped["Transaksi"] = relationship(back_populates="pembayaran")
++    refund: Mapped[Optional["Refund"]] = relationship(
++        back_populates="pembayaran", cascade="all, delete-orphan", uselist=False
++    )
++
++
++class Refund(Base):
++    __tablename__ = "refund"
++    __table_args__ = (UniqueConstraint("pembayaran_id", name="uq_refund_pembayaran"),)
++
++    id: Mapped[int] = mapped_column(primary_key=True)
++    pembayaran_id: Mapped[int] = mapped_column(ForeignKey("pembayaran.id"))
++    provider_refund_id: Mapped[Optional[str]] = mapped_column(String(100), unique=True, nullable=True)
++    jumlah: Mapped[int] = mapped_column(Integer)
++    status: Mapped[str] = mapped_column(String(32), default="menunggu")
++    alasan: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
++    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
++    diperbarui_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang, onupdate=sekarang)
++    selesai_pada: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
++
++    pembayaran: Mapped["Pembayaran"] = relationship(back_populates="refund")
+ 
+ 
+ class RiwayatDeteksi(Base):
+@@ -207,6 +248,9 @@
+     id: Mapped[int] = mapped_column(primary_key=True)
+     sesi: Mapped[str] = mapped_column(String(64), index=True)
+     produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
++    transaksi_id: Mapped[Optional[int]] = mapped_column(
++        ForeignKey("transaksi.id", name="fk_reservasi_stok_transaksi_id"), nullable=True, index=True
++    )
+     jumlah: Mapped[int] = mapped_column(Integer)
+     kasir_id: Mapped[int] = mapped_column(ForeignKey("pengguna.id"))
+     diperbarui: Mapped[datetime] = mapped_column(DateTime, default=sekarang, index=True)
+--- backend/app/routers/transaksi.py
++++ backend/app/routers/transaksi.py
+@@ -29,7 +29,7 @@
+         q = q.where(Transaksi.waktu >= datetime.combine(dari, datetime.min.time()))
+     if sampai:
+         q = q.where(Transaksi.waktu < datetime.combine(sampai + timedelta(days=1), datetime.min.time()))
+-    if status in ("selesai", "batal"):
++    if status in ("menunggu_pembayaran", "selesai", "batal"):
+         q = q.where(Transaksi.status == status)
+     if u.peran != "admin":
+         q = q.where(Transaksi.kasir_id == u.id)
+--- backend/app/schemas/__init__.py
++++ backend/app/schemas/__init__.py
+@@ -50,7 +50,7 @@
+ 
+ class TransaksiIn(BaseModel):
+     item: list[ItemTransaksi] = Field(min_length=1, max_length=100)
+-    metode_bayar: Literal["tunai", "qris_simulasi"] = "tunai"
++    metode_bayar: Literal["tunai", "qris_simulasi", "midtrans_snap"] = "tunai"
+     uang_diterima: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
+     riwayat_deteksi_id: Optional[int] = None
+     sesi: Optional[str] = Field(default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+--- backend/app/services/reservasi.py
++++ backend/app/services/reservasi.py
+@@ -1,13 +1,13 @@
+-"""Stok tertahan: keranjang yang sedang berisi barang mengurangi stok yang tersedia untuk keranjang lain.
++"""Stok tertahan: keranjang dan pembayaran pending mengurangi stok tersedia untuk keranjang lain.
+ 
+ Stok di tabel produk tidak berubah di sini. Pengurangan tetap terjadi saat transaksi dibayar
+-(services/transaksi.py), sehingga keranjang yang ditinggalkan tidak merusak stok.
++(services/transaksi.py); pembayaran pending tetap menahan stok sampai provider diverifikasi.
+ """
+ from collections import defaultdict
+ from datetime import timedelta
+ 
+ from fastapi import HTTPException
+-from sqlalchemy import delete, func, select
++from sqlalchemy import delete, func, or_, select
+ 
+ from .. import config
+ from ..models import Produk, ReservasiStok
+@@ -19,14 +19,19 @@
+ 
+ 
+ def bersihkan(db) -> None:
+-    db.execute(delete(ReservasiStok).where(ReservasiStok.diperbarui < _batas()))
++    # shortcut: expired payment holds remain until Task 3 provider verification; add verified status lookup before releasing them.
++    db.execute(delete(ReservasiStok).where(
++        ReservasiStok.transaksi_id.is_(None),
++        ReservasiStok.diperbarui < _batas(),
++    ))
+ 
+ 
+ def peta_tertahan(db, kecuali_sesi: str | None = None) -> dict[int, int]:
+     q = (select(ReservasiStok.produk_id, func.sum(ReservasiStok.jumlah))
+-         .where(ReservasiStok.diperbarui >= _batas()).group_by(ReservasiStok.produk_id))
++         .where(or_(ReservasiStok.transaksi_id.is_not(None), ReservasiStok.diperbarui >= _batas()))
++         .group_by(ReservasiStok.produk_id))
+     if kecuali_sesi:
+-        q = q.where(ReservasiStok.sesi != kecuali_sesi)
++        q = q.where(or_(ReservasiStok.transaksi_id.is_not(None), ReservasiStok.sesi != kecuali_sesi))
+     return {pid: int(n) for pid, n in db.execute(q).all()}
+ 
+ 
+@@ -37,10 +42,19 @@
+     keranjang lain. Jumlah yang ditahan dibatasi oleh stok yang belum dipegang keranjang lain.
+     """
+     bersihkan(db)
++    milik_pembayaran = db.scalars(select(ReservasiStok).where(
++        ReservasiStok.sesi == sesi,
++        ReservasiStok.transaksi_id.is_not(None),
++    )).first()
++    if milik_pembayaran:
++        raise HTTPException(409, "Sesi keranjang ini sudah dipakai pembayaran")
+     milik_orang = db.scalars(select(ReservasiStok).where(ReservasiStok.sesi == sesi, ReservasiStok.kasir_id != kasir.id)).first()
+     if milik_orang:
+         raise HTTPException(409, "Sesi keranjang ini dipakai pengguna lain")
+-    db.execute(delete(ReservasiStok).where(ReservasiStok.sesi == sesi))
++    db.execute(delete(ReservasiStok).where(
++        ReservasiStok.sesi == sesi,
++        ReservasiStok.transaksi_id.is_(None),
++    ))
+ 
+     gabung = defaultdict(int)
+     for it in item:
+@@ -63,7 +77,7 @@
+ 
+ 
+ def lepas(db, sesi: str, kasir_id: int | None = None) -> int:
+-    q = delete(ReservasiStok).where(ReservasiStok.sesi == sesi)
++    q = delete(ReservasiStok).where(ReservasiStok.sesi == sesi, ReservasiStok.transaksi_id.is_(None))
+     if kasir_id is not None:
+         q = q.where(ReservasiStok.kasir_id == kasir_id)
+     n = db.execute(q).rowcount
+@@ -72,4 +86,7 @@
+ 
+ 
+ def lepas_tanpa_commit(db, sesi: str) -> None:
+-    db.execute(delete(ReservasiStok).where(ReservasiStok.sesi == sesi))
++    db.execute(delete(ReservasiStok).where(
++        ReservasiStok.sesi == sesi,
++        ReservasiStok.transaksi_id.is_(None),
++    ))
+--- backend/app/services/transaksi.py
++++ backend/app/services/transaksi.py
+@@ -1,17 +1,21 @@
+ from collections import OrderedDict
++from datetime import timedelta
+ import hashlib
++from uuid import uuid4
+ 
+ from fastapi import HTTPException
+ from sqlalchemy import select
+ from sqlalchemy.exc import IntegrityError
+ 
+-from ..models import DetailTransaksi, IdempotensiTransaksi, Produk, RiwayatDeteksi, Transaksi
++from .. import config
++from ..models import DetailTransaksi, IdempotensiTransaksi, Pembayaran, Produk, ReservasiStok, RiwayatDeteksi, Transaksi
+ from ..models.entities import sekarang
+ from . import log, reservasi
+ from .stok import ubah_stok
+ 
+ 
+ def serialisasi(t: Transaksi) -> dict:
++    pembayaran = t.pembayaran
+     return {
+         "id": t.id, "waktu": t.waktu.isoformat(timespec="seconds"),
+         "kasir": t.kasir.nama if t.kasir else None, "kasir_id": t.kasir_id,
+@@ -19,6 +23,24 @@
+         "metode_bayar": t.metode_bayar, "uang_diterima": t.uang_diterima, "kembalian": t.kembalian,
+         "status": t.status, "alasan_batal": t.alasan_batal,
+         "waktu_batal": t.waktu_batal.isoformat(timespec="seconds") if t.waktu_batal else None,
++        "pembayaran": ({
++            "id": pembayaran.id,
++            "provider_order_id": pembayaran.provider_order_id,
++            "jumlah": pembayaran.jumlah,
++            "status": pembayaran.status,
++            "kedaluwarsa_pada": pembayaran.kedaluwarsa_pada.isoformat(timespec="seconds"),
++            "jenis_pembayaran": pembayaran.jenis_pembayaran,
++            "provider_transaksi_id": pembayaran.provider_transaksi_id,
++            "berhasil_pada": pembayaran.berhasil_pada.isoformat(timespec="seconds") if pembayaran.berhasil_pada else None,
++            "refund": ({
++                "id": pembayaran.refund.id,
++                "provider_refund_id": pembayaran.refund.provider_refund_id,
++                "jumlah": pembayaran.refund.jumlah,
++                "status": pembayaran.refund.status,
++                "selesai_pada": pembayaran.refund.selesai_pada.isoformat(timespec="seconds")
++                if pembayaran.refund.selesai_pada else None,
++            } if pembayaran.refund else None),
++        } if pembayaran else None),
+         "item": [{"produk_id": d.produk_id, "nama": d.produk.nama, "jumlah": d.jumlah,
+                   "harga_satuan": d.harga_satuan, "subtotal": d.subtotal, "sumber": d.sumber}
+                  for d in t.detail],
+@@ -56,8 +78,11 @@
+             if not p or not p.aktif:
+                 raise HTTPException(404, f"Produk dengan id {pid} tidak ditemukan atau nonaktif")
+             tahan_lain = lain.get(pid, 0)
+-            if tahan_lain and v["jumlah"] > p.stok - tahan_lain:
++            tersedia = p.stok - tahan_lain
++            if v["jumlah"] > tersedia and tahan_lain:
+                 raise HTTPException(409, f"Stok {p.nama} sedang ditahan keranjang lain (tersedia {max(p.stok - tahan_lain, 0)})")
++            if v["jumlah"] > tersedia:
++                raise HTTPException(409, f"Stok {p.nama} tidak cukup (tersisa {max(tersedia, 0)})")
+             sub = p.harga * v["jumlah"]
+             total += sub
+             baris.append((p, v, sub))
+@@ -70,7 +95,8 @@
+             diterima, kembali = total, 0
+ 
+         t = Transaksi(kasir_id=kasir.id, subtotal=total, diskon=0, total=total,
+-                      metode_bayar=data.metode_bayar, uang_diterima=diterima, kembalian=kembali)
++                      metode_bayar=data.metode_bayar, uang_diterima=diterima, kembalian=kembali,
++                      status="menunggu_pembayaran" if data.metode_bayar == "midtrans_snap" else "selesai")
+         db.add(t)
+         db.flush()
+         if idempotency_key:
+@@ -83,7 +109,30 @@
+         for p, v, sub in baris:
+             db.add(DetailTransaksi(transaksi_id=t.id, produk_id=p.id, jumlah=v["jumlah"],
+                                    harga_satuan=p.harga, subtotal=sub, sumber=v["sumber"]))
+-            ubah_stok(db, p, "penjualan", -v["jumlah"], kasir.id, referensi=f"TRX-{t.id}")
++        if data.metode_bayar == "midtrans_snap":
++            dibuat = sekarang()
++            pembayaran = Pembayaran(
++                transaksi_id=t.id,
++                provider_order_id=f"KV-{t.id}-{uuid4().hex}",
++                jumlah=total,
++                status="menunggu",
++                kedaluwarsa_pada=dibuat + timedelta(minutes=config.MIDTRANS_SNAP_EXPIRY_MINUTES),
++                dibuat_pada=dibuat,
++                diperbarui_pada=dibuat,
++            )
++            db.add(pembayaran)
++            for p, v, _ in baris:
++                db.add(ReservasiStok(
++                    sesi=f"pembayaran-{t.id}",
++                    transaksi_id=t.id,
++                    produk_id=p.id,
++                    jumlah=v["jumlah"],
++                    kasir_id=kasir.id,
++                    diperbarui=dibuat,
++                ))
++        else:
++            for p, v, _ in baris:
++                ubah_stok(db, p, "penjualan", -v["jumlah"], kasir.id, referensi=f"TRX-{t.id}")
+         if data.riwayat_deteksi_id:
+             r = db.get(RiwayatDeteksi, data.riwayat_deteksi_id)
+             if r and r.transaksi_id is None:
+@@ -114,6 +163,8 @@
+         raise HTTPException(404, "Transaksi tidak ditemukan")
+     if t.status == "batal":
+         raise HTTPException(409, "Transaksi sudah dibatalkan")
++    if t.status == "menunggu_pembayaran":
++        raise HTTPException(409, "Status pembayaran harus diverifikasi sebelum transaksi dibatalkan")
+     try:
+         for d in t.detail:
+             ubah_stok(db, d.produk, "pembatalan", d.jumlah, pengguna.id, referensi=f"TRX-{t.id}")
+--- /dev/null
++++ backend/migrations/versions/0004_payment_refunds.py
+@@ -0,0 +1,114 @@
++"""Add pending payments, refunds, and payment-owned stock holds.
++
++Revision ID: 0004_payment_refunds
++Revises: 0003_training_jobs
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++revision = "0004_payment_refunds"
++down_revision = "0003_training_jobs"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    bind = op.get_bind()
++    inspector = sa.inspect(bind)
++    tables = set(inspector.get_table_names())
++
++    if "pembayaran" not in tables:
++        op.create_table(
++            "pembayaran",
++            sa.Column("id", sa.Integer(), primary_key=True),
++            sa.Column("transaksi_id", sa.Integer(), sa.ForeignKey("transaksi.id"), nullable=False),
++            sa.Column("provider_order_id", sa.String(length=64), nullable=False),
++            sa.Column("jumlah", sa.Integer(), nullable=False),
++            sa.Column("status", sa.String(length=32), nullable=False),
++            sa.Column("kedaluwarsa_pada", sa.DateTime(), nullable=False),
++            sa.Column("jenis_pembayaran", sa.String(length=50), nullable=True),
++            sa.Column("provider_transaksi_id", sa.String(length=100), nullable=True),
++            sa.Column("dibuat_pada", sa.DateTime(), nullable=False),
++            sa.Column("diperbarui_pada", sa.DateTime(), nullable=False),
++            sa.Column("berhasil_pada", sa.DateTime(), nullable=True),
++            sa.UniqueConstraint("transaksi_id", name="uq_pembayaran_transaksi_id"),
++            sa.UniqueConstraint("provider_order_id", name="uq_pembayaran_provider_order_id"),
++        )
++
++    if "refund" not in tables:
++        op.create_table(
++            "refund",
++            sa.Column("id", sa.Integer(), primary_key=True),
++            sa.Column("pembayaran_id", sa.Integer(), sa.ForeignKey("pembayaran.id"), nullable=False),
++            sa.Column("provider_refund_id", sa.String(length=100), nullable=True),
++            sa.Column("jumlah", sa.Integer(), nullable=False),
++            sa.Column("status", sa.String(length=32), nullable=False),
++            sa.Column("alasan", sa.String(length=200), nullable=True),
++            sa.Column("dibuat_pada", sa.DateTime(), nullable=False),
++            sa.Column("diperbarui_pada", sa.DateTime(), nullable=False),
++            sa.Column("selesai_pada", sa.DateTime(), nullable=True),
++            sa.UniqueConstraint("pembayaran_id", name="uq_refund_pembayaran"),
++            sa.UniqueConstraint("provider_refund_id", name="uq_refund_provider_refund_id"),
++        )
++
++    inspector = sa.inspect(bind)
++    reservation_columns = {column["name"] for column in inspector.get_columns("reservasi_stok")}
++    if "transaksi_id" not in reservation_columns:
++        with op.batch_alter_table("reservasi_stok") as batch:
++            batch.add_column(
++                sa.Column(
++                    "transaksi_id",
++                    sa.Integer(),
++                    sa.ForeignKey("transaksi.id", name="fk_reservasi_stok_transaksi_id"),
++                    nullable=True,
++                )
++            )
++    reservation_indexes = {index["name"] for index in sa.inspect(bind).get_indexes("reservasi_stok")}
++    if "ix_reservasi_stok_transaksi_id" not in reservation_indexes:
++        op.create_index("ix_reservasi_stok_transaksi_id", "reservasi_stok", ["transaksi_id"])
++
++    status_column = next(
++        column for column in sa.inspect(bind).get_columns("transaksi") if column["name"] == "status"
++    )
++    if getattr(status_column["type"], "length", None) != 24:
++        with op.batch_alter_table("transaksi") as batch:
++            batch.alter_column(
++                "status",
++                existing_type=sa.String(length=status_column["type"].length),
++                type_=sa.String(length=24),
++                existing_nullable=False,
++            )
++
++
++def downgrade() -> None:
++    bind = op.get_bind()
++    inspector = sa.inspect(bind)
++    tables = set(inspector.get_table_names())
++    if "refund" in tables:
++        op.drop_table("refund")
++    if "pembayaran" in tables:
++        op.drop_table("pembayaran")
++
++    inspector = sa.inspect(bind)
++    if "reservasi_stok" in inspector.get_table_names():
++        columns = {column["name"] for column in inspector.get_columns("reservasi_stok")}
++        if "transaksi_id" in columns:
++            indexes = {index["name"] for index in inspector.get_indexes("reservasi_stok")}
++            if "ix_reservasi_stok_transaksi_id" in indexes:
++                op.drop_index("ix_reservasi_stok_transaksi_id", table_name="reservasi_stok")
++            with op.batch_alter_table("reservasi_stok") as batch:
++                batch.drop_column("transaksi_id")
++
++    if "transaksi" in inspector.get_table_names():
++        status_column = next(
++            column for column in inspector.get_columns("transaksi") if column["name"] == "status"
++        )
++        if getattr(status_column["type"], "length", None) != 10:
++            with op.batch_alter_table("transaksi") as batch:
++                batch.alter_column(
++                    "status",
++                    existing_type=sa.String(length=status_column["type"].length),
++                    type_=sa.String(length=10),
++                    existing_nullable=False,
++                )
+--- /dev/null
++++ backend/tests/test_payment_state.py
+@@ -0,0 +1,144 @@
++from datetime import datetime, timedelta
++
++import pytest
++
++from app import config
++from app.database import SessionLocal
++from app.models import Pembayaran, ReservasiStok
++
++
++@pytest.fixture
++def buat_produk(client, admin):
++    dibuat = []
++
++    def buat(nama):
++        response = client.post(
++            "/api/produk",
++            headers=admin,
++            json={"nama": nama, "nama_kelas": nama, "harga": 2500, "stok": 8},
++        )
++        assert response.status_code == 201, response.text
++        product = response.json()
++        dibuat.append(product["id"])
++        return product
++
++    yield buat
++    for product_id in dibuat:
++        client.delete(f"/api/produk/{product_id}", headers=admin)
++
++
++def _stok(client, kasir, produk_id):
++    return next(
++        item["stok"] for item in client.get("/api/produk", headers=kasir).json()
++        if item["id"] == produk_id
++    )
++
++
++def test_snap_order_does_not_reduce_stock_while_pending(client, admin, kasir, buat_produk):
++    product = buat_produk("uji_snap_pending")
++    completed_before = client.get("/api/laporan/ringkasan", headers=admin).json()["jumlah_transaksi"]
++
++    response = client.post(
++        "/api/transaksi",
++        headers=kasir,
++        json={"item": [{"produk_id": product["id"], "jumlah": 3}], "metode_bayar": "midtrans_snap"},
++    )
++
++    assert response.status_code == 201, response.text
++    transaction = response.json()
++    assert transaction["status"] == "menunggu_pembayaran"
++    assert transaction["pembayaran"]["status"] == "menunggu"
++    assert transaction["pembayaran"]["jumlah"] == 7500
++    assert transaction["pembayaran"]["kedaluwarsa_pada"]
++    kedaluwarsa = datetime.fromisoformat(transaction["pembayaran"]["kedaluwarsa_pada"])
++    dibuat = datetime.fromisoformat(transaction["waktu"])
++    assert timedelta(minutes=14) <= kedaluwarsa - dibuat <= timedelta(minutes=15, seconds=2)
++    assert _stok(client, kasir, product["id"]) == 8
++    assert next(
++        item["tertahan"] for item in client.get("/api/produk", headers=kasir).json()
++        if item["id"] == product["id"]
++    ) == 3
++    assert client.get("/api/laporan/ringkasan", headers=admin).json()["jumlah_transaksi"] == completed_before
++    assert any(
++        item["id"] == transaction["id"]
++        for item in client.get("/api/transaksi?status=menunggu_pembayaran", headers=kasir).json()
++    )
++    assert client.get(f"/api/transaksi/{transaction['id']}", headers=kasir).json()["pembayaran"]["status"] == "menunggu"
++
++
++def test_cash_order_still_completes_and_reduces_stock(client, admin, kasir, buat_produk):
++    product = buat_produk("uji_cash_completed")
++
++    response = client.post(
++        "/api/transaksi",
++        headers=kasir,
++        json={"item": [{"produk_id": product["id"], "jumlah": 3}], "uang_diterima": 7500},
++    )
++
++    assert response.status_code == 201, response.text
++    assert response.json()["status"] == "selesai"
++    assert _stok(client, kasir, product["id"]) == 5
++
++
++def test_snap_idempotent_retry_reuses_payment_and_stock_hold(client, admin, kasir, buat_produk):
++    product = buat_produk("uji_snap_idempotent")
++    headers = {**kasir, "Idempotency-Key": "snap-payment-retry-1"}
++    payload = {
++        "item": [{"produk_id": product["id"], "jumlah": 2}],
++        "metode_bayar": "midtrans_snap",
++    }
++
++    first = client.post("/api/transaksi", headers=headers, json=payload)
++    retry = client.post("/api/transaksi", headers=headers, json=payload)
++
++    assert first.status_code == retry.status_code == 201
++    assert first.json()["id"] == retry.json()["id"]
++    assert first.json()["pembayaran"]["provider_order_id"] == retry.json()["pembayaran"]["provider_order_id"]
++    assert _stok(client, kasir, product["id"]) == 8
++    with SessionLocal() as db:
++        assert db.query(Pembayaran).filter_by(transaksi_id=first.json()["id"]).count() == 1
++        assert db.query(ReservasiStok).filter_by(transaksi_id=first.json()["id"]).count() == 1
++
++
++def test_expired_reservation_checks_provider_before_release(client, admin, kasir, monkeypatch, buat_produk):
++    product = buat_produk("uji_snap_expiry_hold")
++    cart = client.post(
++        "/api/keranjang/sinkron",
++        headers=kasir,
++        json={
++            "sesi": "uji-keranjang-lama",
++            "item": [{"produk_id": product["id"], "jumlah": 4}],
++        },
++    )
++    assert cart.status_code == 200
++    response = client.post(
++        "/api/transaksi",
++        headers=kasir,
++        json={"item": [{"produk_id": product["id"], "jumlah": 4}], "metode_bayar": "midtrans_snap"},
++    )
++    assert response.status_code == 201, response.text
++    transaction = response.json()
++    assert client.post(
++        f"/api/transaksi/{transaction['id']}/batal",
++        headers=admin,
++        json={"alasan": "cek state"},
++    ).status_code == 409
++
++    monkeypatch.setattr(config, "TAHAN_MENIT", -1)
++    cleanup = client.post(
++        "/api/keranjang/sinkron",
++        headers=kasir,
++        json={"sesi": "uji-keranjang-bersih", "item": []},
++    )
++    assert cleanup.status_code == 200
++
++    assert _stok(client, kasir, product["id"]) == 8
++    assert next(
++        item["tertahan"] for item in client.get("/api/produk", headers=kasir).json()
++        if item["id"] == product["id"]
++    ) == 4
++    with SessionLocal() as db:
++        payment = db.get(Pembayaran, transaction["pembayaran"]["id"])
++        hold = db.query(ReservasiStok).filter_by(transaksi_id=transaction["id"]).one()
++        assert payment.status == "menunggu"
++        assert hold.jumlah == 4

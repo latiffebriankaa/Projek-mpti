@@ -1,0 +1,119 @@
+# Task 3 fix round 2 snapshot diff (no Git repository)
+--- backend/app/services/model_training.py
++++ backend/app/services/model_training.py
+@@ -46,18 +46,16 @@
+ 
+ 
+ def siapkan_dataset(db: Session, job_id: int) -> dict:
+-    rows = db.execute(
++    all_rows = db.execute(
+         select(SampelLatih, Produk)
+-        .join(Produk, SampelLatih.produk_id == Produk.id)
+-        .where(
+-            Produk.aktif.is_(True),
+-            SampelLatih.label_status == "valid",
+-        )
++        .outerjoin(Produk, SampelLatih.produk_id == Produk.id)
+         .order_by(Produk.id, SampelLatih.id)
+     ).all()
+ 
+-    for sample, product in rows:
+-        if not product or not product.aktif:
++    for sample, product in all_rows:
++        if product is None:
++            raise RuntimeError("Sampel memiliki produk_id yang tidak ditemukan")
++        if not product.aktif:
+             raise RuntimeError("Sampel memiliki produk_id yang tidak aktif")
+         if not product.nama_kelas or not product.nama_kelas.strip():
+             raise RuntimeError("Sampel memiliki nama kelas produk yang tidak valid")
+@@ -74,6 +72,19 @@
+         x1, y1, x2, y2 = (float(value) for value in coordinates)
+         if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+             raise RuntimeError("Sampel memiliki kotak bounds yang tidak terurut atau tidak ternormalisasi")
++        if capture_group_split(sample.capture_group) != sample.split:
++            raise RuntimeError("Split sampel tidak konsisten dengan capture_group")
++        source = config.FOTO_LATIH_DIR / Path(sample.foto_path).name
++        if not source.is_file():
++            raise RuntimeError(f"Foto sampel tidak ditemukan: {sample.foto_path}")
++
++    rows = [
++        (sample, product)
++        for sample, product in all_rows
++        if product is not None
++        and product.aktif
++        and sample.label_status == "valid"
++    ]
+ 
+     readiness = kesiapan_dataset(db)
+     if not readiness["siap"]:
+--- backend/tests/test_training_jobs.py
++++ backend/tests/test_training_jobs.py
+@@ -1,7 +1,7 @@
+ from pathlib import Path
+ 
+ import pytest
+-from sqlalchemy import select
++from sqlalchemy import delete, select
+ 
+ from app.database import SessionLocal
+ from app.models import Produk, SampelLatih, TrainingJob
+@@ -148,6 +148,59 @@
+         db.close()
+ 
+ 
++def test_dataset_rejects_inactive_stored_sample(monkeypatch, tmp_path):
++    db = SessionLocal()
++    try:
++        db.execute(delete(SampelLatih).where(
++            SampelLatih.capture_group.like("invalid-box-group-%")
++        ))
++        db.commit()
++        monkeypatch.setattr(model_training.config, "FOTO_LATIH_DIR", tmp_path)
++        monkeypatch.setattr(model_training.config, "TRAINING_RUNS_DIR", tmp_path / "runs")
++
++        active = Produk(nama="valid-training-product", nama_kelas="valid-training-product",
++                        harga=1000, stok=5)
++        inactive = Produk(nama="inactive-training-product", nama_kelas="inactive-training-product",
++                          harga=1000, stok=5, aktif=False)
++        db.add_all([active, inactive])
++        db.flush()
++
++        for index, split in enumerate(("train", "val", "test")):
++            source = tmp_path / f"valid-{index}.jpg"
++            source.write_bytes(foto())
++            db.add(SampelLatih(
++                produk_id=active.id,
++                foto_path=source.name,
++                capture_group=("group-0", "group-1", "group-7")[index],
++                kotak_x1=0.1,
++                kotak_y1=0.1,
++                kotak_x2=0.9,
++                kotak_y2=0.9,
++                split=split,
++                label_status="valid",
++            ))
++
++        inactive_source = tmp_path / "inactive.jpg"
++        inactive_source.write_bytes(foto())
++        db.add(SampelLatih(
++            produk_id=inactive.id,
++            foto_path=inactive_source.name,
++            capture_group="inactive-training-group",
++            kotak_x1=0.1,
++            kotak_y1=0.1,
++            kotak_x2=0.9,
++            kotak_y2=0.9,
++            split="train",
++            label_status="valid",
++        ))
++        db.commit()
++
++        with pytest.raises(RuntimeError, match="tidak aktif"):
++            model_training.siapkan_dataset(db, 998)
++    finally:
++        db.close()
++
++
+ def test_database_commit_failure_restores_active_model(monkeypatch, tmp_path):
+     db = SessionLocal()
+     try:

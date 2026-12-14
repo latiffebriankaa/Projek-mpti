@@ -1,0 +1,191 @@
+# Fix-round delta: diff between pre-fix and post-fix task snapshot packages (non-Git workspace)
+--- package-before-fix
++++ package-after-fix
+@@ -230,24 +230,22 @@
+              "waktu_proses_ms": ms, "kotak": kotak, "item": item, "kelas_tak_dikenal": sorted(set(tak_dikenal))}
+ --- /dev/null
+ +++ backend/app/services/training_data.py
+-@@ -0,0 +1,137 @@
++@@ -0,0 +1,129 @@
+ +import io
+++import hashlib
+ +import uuid
+ +import warnings
+ +from collections import Counter
+ +
+ +from fastapi import HTTPException
+ +from PIL import Image
+-+from sqlalchemy import func, select
+++from sqlalchemy import select
+ +from sqlalchemy.orm import Session
+ +
+ +from .. import config
+ +from ..models import Produk, SampelLatih
+ +
+ +_FORMAT = {"image/jpeg": ("JPEG", ".jpg"), "image/png": ("PNG", ".png"), "image/webp": ("WEBP", ".webp")}
+-+_SPLIT_TARGET = {"train": 0.7, "val": 0.2, "test": 0.1}
+-+
+-+
+ +def _format_foto(data: bytes, content_type: str) -> str:
+ +    if content_type not in _FORMAT:
+ +        raise HTTPException(415, "Format foto harus JPG, PNG, atau WebP")
+@@ -271,22 +269,16 @@
+ +    return extension
+ +
+ +
+-+def _split_untuk(db: Session, produk_id: int, capture_group: str) -> str:
+-+    sudah_ada = db.scalar(
+-+        select(SampelLatih.split).where(
+-+            SampelLatih.produk_id == produk_id,
+-+            SampelLatih.capture_group == capture_group,
+-+        ).limit(1)
+-+    )
+-+    if sudah_ada:
+-+        return sudah_ada
+-+
+-+    jumlah = dict(db.execute(
+-+        select(SampelLatih.split, func.count(func.distinct(SampelLatih.capture_group)))
+-+        .where(SampelLatih.produk_id == produk_id)
+-+        .group_by(SampelLatih.split)
+-+    ).all())
+-+    return min(_SPLIT_TARGET, key=lambda nama: jumlah.get(nama, 0) / _SPLIT_TARGET[nama])
+++def _split_untuk(capture_group: str) -> str:
+++    bucket = int.from_bytes(
+++        hashlib.sha256(capture_group.encode("utf-8")).digest()[:8],
+++        byteorder="big",
+++    ) % 100
+++    if bucket < 70:
+++        return "train"
+++    if bucket < 90:
+++        return "val"
+++    return "test"
+ +
+ +
+ +def simpan_sampel(db: Session, produk: Produk, data: bytes, content_type: str,
+@@ -295,7 +287,7 @@
+ +    nama = f"{uuid.uuid4().hex}{extension}"
+ +    path = config.FOTO_LATIH_DIR / nama
+ +    try:
+-+        split = _split_untuk(db, produk.id, capture_group)
+++        split = _split_untuk(capture_group)
+ +        path.write_bytes(data)
+ +        sample = SampelLatih(
+ +            produk_id=produk.id,
+@@ -369,8 +361,53 @@
+ +        warnings_.append({"pesan": "Belum ada sampel untuk dataset."})
+ +    return {"siap": bool(classes) and not warnings_, "kelas": classes, "peringatan": warnings_}
+ --- /dev/null
+++++ backend/migrations/versions/0002_training_samples.py
++@@ -0,0 +1,42 @@
+++"""Add labeled training samples.
+++
+++Revision ID: 0002_training_samples
+++Revises: 0001_baseline
+++"""
+++from alembic import op
+++import sqlalchemy as sa
+++
+++
+++revision = "0002_training_samples"
+++down_revision = "0001_baseline"
+++branch_labels = None
+++depends_on = None
+++
+++
+++def upgrade() -> None:
+++    if "sampel_latih" in sa.inspect(op.get_bind()).get_table_names():
+++        return
+++
+++    op.create_table(
+++        "sampel_latih",
+++        sa.Column("id", sa.Integer(), primary_key=True),
+++        sa.Column("produk_id", sa.Integer(), sa.ForeignKey("produk.id"), nullable=False),
+++        sa.Column("foto_path", sa.String(length=255), nullable=False),
+++        sa.Column("capture_group", sa.String(length=64), nullable=False),
+++        sa.Column("kotak_x1", sa.Float(), nullable=False),
+++        sa.Column("kotak_y1", sa.Float(), nullable=False),
+++        sa.Column("kotak_x2", sa.Float(), nullable=False),
+++        sa.Column("kotak_y2", sa.Float(), nullable=False),
+++        sa.Column("split", sa.String(length=5), nullable=False),
+++        sa.Column("label_status", sa.String(length=10), nullable=False),
+++        sa.Column("dibuat_pada", sa.DateTime(), nullable=False),
+++    )
+++    op.create_index("ix_sampel_latih_produk_id", "sampel_latih", ["produk_id"])
+++    op.create_index("ix_sampel_latih_produk_split", "sampel_latih", ["produk_id", "split"])
+++    op.create_index("ix_sampel_latih_produk_capture", "sampel_latih", ["produk_id", "capture_group"])
+++
+++
+++def downgrade() -> None:
+++    if "sampel_latih" not in sa.inspect(op.get_bind()).get_table_names():
+++        return
+++    op.drop_table("sampel_latih")
++--- /dev/null
+ +++ backend/tests/test_training_data.py
+-@@ -0,0 +1,186 @@
++@@ -0,0 +1,206 @@
+ +import io
+ +import json
+ +
+@@ -466,6 +503,24 @@
+ +    assert set(config.FOTO_LATIH_DIR.iterdir()) == before
+ +
+ +
+++def test_capture_group_split_is_stable_across_products(client, admin):
+++    first = produk_baru(client, admin, "training_cross_product_one")
+++    second = produk_baru(client, admin, "training_cross_product_two")
+++    capture_group = "shared-capture-group"
+++
+++    first_response = unggah_sampel(
+++        client, admin, first["id"], capture_group=capture_group
+++    )
+++    second_response = unggah_sampel(
+++        client, admin, second["id"], capture_group=capture_group
+++    )
+++
+++    assert first_response.status_code == 201, first_response.text
+++    assert second_response.status_code == 201, second_response.text
+++    assert first_response.json()["split"] == second_response.json()["split"]
+++    assert first_response.json()["split"] in {"train", "val", "test"}
+++
+++
+ +def test_sample_database_error_is_not_reported_as_success(client, admin, monkeypatch):
+ +    product_data = produk_baru(client, admin, "training_db_error")
+ +    before = set(config.FOTO_LATIH_DIR.iterdir())
+@@ -475,7 +530,7 @@
+ +        def database_error(*args, **kwargs):
+ +            raise RuntimeError("database unavailable")
+ +
+-+        monkeypatch.setattr(db, "scalar", database_error)
+++        monkeypatch.setattr(db, "commit", database_error)
+ +        with pytest.raises(HTTPException) as error:
+ +            simpan_sampel(db, product, foto(), "image/jpeg", [0.1, 0.1, 0.9, 0.9], "database-error")
+ +
+@@ -486,10 +541,12 @@
+ +def test_dataset_readiness_counts_labels_by_class(client, admin):
+ +    first = produk_baru(client, admin, "training_ready_one")
+ +    second = produk_baru(client, admin, "training_ready_two")
+-+    for index in range(3):
+-+        response = unggah_sampel(
+-+            client, admin, first["id"], capture_group=f"burst-one-{index}"
+-+        )
+++    for capture_group in (
+++        "group-0",
+++        "group-1",
+++        "group-7",
+++    ):
+++        response = unggah_sampel(client, admin, first["id"], capture_group=capture_group)
+ +        assert response.status_code == 201, response.text
+ +    unggah_sampel(client, admin, second["id"], capture_group="burst-two-0")
+ +
+@@ -509,9 +566,9 @@
+ +
+ +def test_dataset_readiness_requires_a_valid_test_sample(client, admin):
+ +    product = produk_baru(client, admin, "training_invalid_test")
+-+    for index in range(3):
+++    for capture_group in ("group-0", "group-1", "group-7"):
+ +        response = unggah_sampel(
+-+            client, admin, product["id"], capture_group=f"invalid-test-{index}"
+++            client, admin, product["id"], capture_group=capture_group
+ +        )
+ +        assert response.status_code == 201, response.text
+ +

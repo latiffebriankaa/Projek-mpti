@@ -1,0 +1,19 @@
+# Konfigurasi dataset YOLO. Ubah "names" sesuai daftar produk (urutan = nomor kelas)
+# dan pastikan setiap nama SAMA PERSIS dengan kolom "Nama kelas" pada menu Produk.
+path: dataset
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: roti_cokelat
+  1: roti_keju
+  2: roti_sosis
+  3: donat_gula
+  4: brownies
+  5: bolu_kukus
+  6: kue_lapis
+  7: risoles
+  8: pastel
+  9: tahu_isi
+  10: lemper
+  11: onde_onde

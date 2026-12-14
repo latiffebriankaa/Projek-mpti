@@ -1,0 +1,29 @@
+# Supplemental Task 3 diff hunks reconstructed from the implementer's pre-edit context
+--- backend/app/database.py
++++ backend/app/database.py
+@@
+ config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+ config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+ config.FOTO_LATIH_DIR.mkdir(parents=True, exist_ok=True)
++config.MODEL_CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
++config.TRAINING_RUNS_DIR.mkdir(parents=True, exist_ok=True)
+--- backend/app/models/__init__.py
++++ backend/app/models/__init__.py
+@@
+     IdempotensiTransaksi,
+     LogAktivitas,
++    ModelVersion,
+     PergerakanStok,
+@@
+     SampelLatih,
+     Transaksi,
++    TrainingJob,
+ )
+--- backend/tests/test_migrations.py
++++ backend/tests/test_migrations.py
+@@ test_migration_cli_upgrades_database
+-assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002_training_samples"
++assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0003_training_jobs"
+@@ test_upgrade_adds_training_samples_to_baseline_database
+-assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002_training_samples"
++assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0003_training_jobs"

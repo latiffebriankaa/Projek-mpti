@@ -1,0 +1,503 @@
+# Task 1 snapshot diff (no Git repository)
+--- /dev/null
++++ backend/alembic.ini
+@@ -0,0 +1,30 @@
++[alembic]
++script_location = migrations
++prepend_sys_path = .
++path_separator = os
++
++sqlalchemy.url =
++
++[loggers]
++keys = root
++
++[handlers]
++keys = console
++
++[formatters]
++keys = generic
++
++[logger_root]
++level = WARN
++handlers = console
++qualname =
++
++[handler_console]
++class = StreamHandler
++args = (sys.stderr,)
++level = NOTSET
++formatter = generic
++
++[formatter_generic]
++format = %(levelname)-5.5s [%(name)s] %(message)s
++datefmt = %H:%M:%S
+--- /dev/null
++++ backend/migrations/env.py
+@@ -0,0 +1,193 @@
++from sqlalchemy import create_engine, inspect, UniqueConstraint
++from alembic import command
++from alembic import context
++
++from app import models  # noqa: F401
++from app.config import DATABASE_URL
++from app.database import Base
++
++
++def migration_database_url(config):
++    return (
++        config.attributes.get("database_url")
++        or context.config.get_main_option("sqlalchemy.url")
++        or DATABASE_URL
++    )
++
++
++def get_bind(config=None):
++    url = migration_database_url(config) if config is not None else DATABASE_URL
++    return create_engine(url)
++
++
++def schema_mismatches(connection):
++    inspector = inspect(connection)
++    table_names = set(inspector.get_table_names())
++    mismatches = []
++
++    extra_tables = sorted(table_names - set(Base.metadata.tables) - {"alembic_version"})
++    if extra_tables:
++        mismatches.append(f"unexpected tables: {extra_tables}")
++
++    for table_name, table in Base.metadata.tables.items():
++        if table_name not in table_names:
++            mismatches.append(f"missing table: {table_name}")
++            continue
++
++        actual_columns = {column["name"]: column for column in inspector.get_columns(table_name)}
++        column_names = set(actual_columns)
++        expected_columns = set(table.columns.keys())
++        if column_names != expected_columns:
++            missing = sorted(expected_columns - column_names)
++            extra = sorted(column_names - expected_columns)
++            if missing:
++                mismatches.append(f"{table_name}: missing columns {missing}")
++            if extra:
++                mismatches.append(f"{table_name}: unexpected columns {extra}")
++
++        for column_name, expected_column in table.columns.items():
++            actual_column = actual_columns.get(column_name)
++            if actual_column is None:
++                continue
++
++            actual_type = actual_column["type"]
++            try:
++                actual_type = actual_type.as_generic()
++            except (AttributeError, NotImplementedError):
++                pass
++            expected_type = expected_column.type
++            try:
++                expected_type = expected_type.as_generic()
++            except (AttributeError, NotImplementedError):
++                pass
++
++            actual_type_signature = (
++                type(actual_type).__name__,
++                getattr(actual_type, "length", None),
++                getattr(actual_type, "precision", None),
++                getattr(actual_type, "scale", None),
++            )
++            expected_type_signature = (
++                type(expected_type).__name__,
++                getattr(expected_type, "length", None),
++                getattr(expected_type, "precision", None),
++                getattr(expected_type, "scale", None),
++            )
++            if actual_type_signature != expected_type_signature:
++                mismatches.append(
++                    f"{table_name}.{column_name}: type does not match baseline "
++                    f"(expected {expected_type_signature}, found {actual_type_signature})"
++                )
++
++            if bool(actual_column.get("nullable")) != bool(expected_column.nullable):
++                mismatches.append(f"{table_name}.{column_name}: nullability does not match baseline")
++            if bool(actual_column.get("primary_key", False)) != bool(expected_column.primary_key):
++                mismatches.append(f"{table_name}.{column_name}: primary key does not match baseline")
++
++            actual_default = actual_column.get("default")
++            expected_default = None
++            if expected_column.server_default is not None:
++                expected_default = str(expected_column.server_default.arg)
++            if actual_default is not None:
++                actual_default = str(actual_default).strip().strip("'\"")
++            if expected_default is not None:
++                expected_default = str(expected_default).strip().strip("'\"")
++            if actual_default != expected_default:
++                mismatches.append(f"{table_name}.{column_name}: default does not match baseline")
++
++        foreign_keys = {
++            (
++                tuple(foreign_key["constrained_columns"]),
++                foreign_key["referred_table"],
++                tuple(foreign_key["referred_columns"]),
++            )
++            for foreign_key in inspector.get_foreign_keys(table_name)
++        }
++        expected_foreign_keys = {
++            (
++                (foreign_key.parent.name,),
++                foreign_key.column.table.name,
++                (foreign_key.column.name,),
++            )
++            for foreign_key in table.foreign_keys
++        }
++        if foreign_keys != expected_foreign_keys:
++            mismatches.append(f"{table_name}: foreign keys do not match baseline")
++
++        actual_indexes = {
++            (tuple(index["column_names"]), bool(index.get("unique")))
++            for index in inspector.get_indexes(table_name)
++        }
++        actual_indexes.update(
++            (tuple(constraint["column_names"]), True)
++            for constraint in inspector.get_unique_constraints(table_name)
++        )
++
++        expected_indexes = set()
++        for index in table.indexes:
++            expected_indexes.add((tuple(index.columns.keys()), bool(index.unique)))
++        for column in table.columns:
++            if column.index:
++                expected_indexes.add((tuple([column.name]), bool(column.unique)))
++            if column.unique:
++                expected_indexes.add((tuple([column.name]), True))
++        for constraint in table.constraints:
++            if isinstance(constraint, UniqueConstraint):
++                expected_indexes.add((tuple(column.name for column in constraint.columns), True))
++
++        if actual_indexes != expected_indexes:
++            mismatches.append(f"{table_name}: indexes do not match baseline")
++
++    return mismatches
++
++
++def verify_baseline_schema(connection):
++    mismatches = schema_mismatches(connection)
++    if mismatches:
++        raise RuntimeError("Schema mismatch: " + "; ".join(mismatches))
++
++
++def stamp_verified_database(config, revision="0001_baseline"):
++    database_url = migration_database_url(config)
++    config.set_main_option("sqlalchemy.url", database_url)
++    engine = create_engine(database_url)
++    try:
++        with engine.connect() as connection:
++            verify_baseline_schema(connection)
++        command.stamp(config, revision)
++    finally:
++        engine.dispose()
++
++
++def run_migrations_offline() -> None:
++    url = migration_database_url(context.config)
++    context.configure(
++        url=url,
++        target_metadata=Base.metadata,
++        literal_binds=True,
++        dialect_opts={"paramstyle": "named"},
++    )
++    with context.begin_transaction():
++        context.run_migrations()
++
++
++def run_migrations_online() -> None:
++    url = migration_database_url(context.config)
++    connectable = create_engine(url)
++    with connectable.connect() as connection:
++        context.configure(connection=connection, target_metadata=Base.metadata)
++        with context.begin_transaction():
++            context.run_migrations()
++    connectable.dispose()
++
++
++try:
++    offline_mode = context.is_offline_mode()
++except AttributeError:
++    # env.py is importable outside an Alembic context for stamp verification.
++    pass
++else:
++    if offline_mode:
++        run_migrations_offline()
++    else:
++        run_migrations_online()
+--- /dev/null
++++ backend/migrations/script.py.mako
+@@ -0,0 +1,25 @@
++"""${message}
++
++Revision ID: ${up_revision}
++Revises: ${down_revision | comma,n}
++Create Date: ${create_date}
++
++"""
++from typing import Sequence, Union
++
++from alembic import op
++import sqlalchemy as sa
++${imports if imports else ""}
++
++revision: str = ${repr(up_revision)}
++down_revision: Union[str, None] = ${repr(down_revision)}
++branch_labels: Union[str, Sequence[str], None] = ${repr(branch_labels)}
++depends_on: Union[str, Sequence[str], None] = ${repr(depends_on)}
++
++
++def upgrade() -> None:
++    ${upgrades if upgrades else "pass"}
++
++
++def downgrade() -> None:
++    ${downgrades if downgrades else "pass"}
+--- /dev/null
++++ backend/migrations/versions/0001_baseline.py
+@@ -0,0 +1,34 @@
++"""KasirVision current schema baseline.
++
++Revision ID: 0001_baseline
++Revises:
++"""
++from alembic import op
++from sqlalchemy import inspect
++
++from app.database import Base
++from app import models  # noqa: F401
++
++
++revision = "0001_baseline"
++down_revision = None
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    bind = op.get_bind()
++    inspector = inspect(bind)
++    existing_tables = set(inspector.get_table_names()) - {"alembic_version"}
++
++    if existing_tables:
++        raise RuntimeError(
++            "Existing database has tables; verify it and use "
++            "'alembic stamp 0001_baseline' instead of baseline upgrade"
++        )
++
++    Base.metadata.create_all(bind)
++
++
++def downgrade() -> None:
++    Base.metadata.drop_all(op.get_bind())
+--- backend/requirements.txt
++++ backend/requirements.txt
+@@ -1,6 +1,7 @@
+ fastapi>=0.110
+ uvicorn[standard]>=0.27
+ sqlalchemy>=2.0
++alembic>=1.13
+ psycopg[binary]>=3.1
+ pydantic>=2.5
+ PyJWT>=2.8
+--- backend/tests/conftest.py
++++ backend/tests/conftest.py
+@@ -6,15 +6,22 @@
+ os.environ["KV_DATA_DIR"] = _tmp
+ os.environ["KV_BCRYPT_ROUNDS"] = "4"
+ os.environ["KV_DETEKSI_MODE"] = "simulasi"
++os.environ["KV_DATABASE_URL"] = f"sqlite:///{(_tmp.replace(chr(92), '/') + '/kasirvision.db')}"
+ 
+ import pytest  # noqa: E402
+ from fastapi.testclient import TestClient  # noqa: E402
++from alembic import command  # noqa: E402
++from alembic.config import Config  # noqa: E402
+ 
+ from app.main import app  # noqa: E402
++from app.config import DATABASE_URL  # noqa: E402
+ 
+ 
+ @pytest.fixture(scope="session")
+ def client():
++    config = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
++    config.attributes["database_url"] = DATABASE_URL
++    command.upgrade(config, "head")
+     with TestClient(app) as c:
+         yield c
+     shutil.rmtree(_tmp, ignore_errors=True)
+--- /dev/null
++++ backend/tests/test_migrations.py
+@@ -0,0 +1,170 @@
++from pathlib import Path
++
++import pytest
++from alembic import command
++from alembic.config import Config
++from sqlalchemy import create_engine, inspect, text
++
++from app.database import Base
++
++
++BACKEND_DIR = Path(__file__).resolve().parents[1]
++
++
++def alembic_config(database_url: str) -> Config:
++    config = Config(str(BACKEND_DIR / "alembic.ini"))
++    config.attributes["database_url"] = database_url
++    return config
++
++
++def test_upgrade_empty_database_creates_current_tables(tmp_path):
++    db_path = tmp_path / "fresh.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    command.upgrade(alembic_config(database_url), "head")
++
++    engine = create_engine(database_url)
++    inspector = inspect(engine)
++    assert set(Base.metadata.tables).issubset(set(inspector.get_table_names()))
++
++    expected_foreign_keys = {
++        "transaksi": {
++            ("kasir_id", "pengguna", "id"),
++            ("dibatalkan_oleh", "pengguna", "id"),
++        },
++        "idempotensi_transaksi": {
++            ("pengguna_id", "pengguna", "id"),
++            ("transaksi_id", "transaksi", "id"),
++        },
++        "detail_transaksi": {
++            ("transaksi_id", "transaksi", "id"),
++            ("produk_id", "produk", "id"),
++        },
++        "riwayat_deteksi": {
++            ("kasir_id", "pengguna", "id"),
++            ("transaksi_id", "transaksi", "id"),
++        },
++        "pergerakan_stok": {
++            ("produk_id", "produk", "id"),
++            ("pengguna_id", "pengguna", "id"),
++        },
++        "log_aktivitas": {
++            ("pengguna_id", "pengguna", "id"),
++        },
++        "reservasi_stok": {
++            ("produk_id", "produk", "id"),
++            ("kasir_id", "pengguna", "id"),
++        },
++    }
++    for table_name, expected in expected_foreign_keys.items():
++        actual = {
++            (constrained[0], referred_table, referred[0])
++            for foreign_key in inspector.get_foreign_keys(table_name)
++            for constrained in [foreign_key["constrained_columns"]]
++            for referred in [foreign_key["referred_columns"]]
++            for referred_table in [foreign_key["referred_table"]]
++        }
++        assert actual == expected
++    with engine.connect() as connection:
++        assert connection.execute(text("PRAGMA foreign_keys")).scalar() in (0, 1)
++    engine.dispose()
++
++
++def test_upgrade_rejects_non_empty_unversioned_database(tmp_path):
++    db_path = tmp_path / "unrelated.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    with engine.begin() as connection:
++        connection.execute(text("CREATE TABLE data_lama (id INTEGER PRIMARY KEY)"))
++    engine.dispose()
++
++    with pytest.raises(RuntimeError, match="Existing application schema|Existing.*table|baseline upgrade"):
++        command.upgrade(alembic_config(database_url), "head")
++
++    engine = create_engine(database_url)
++    inspector = inspect(engine)
++    assert "data_lama" in inspector.get_table_names()
++    with engine.connect() as connection:
++        if "alembic_version" in inspector.get_table_names():
++            assert connection.execute(text("SELECT COUNT(*) FROM alembic_version")).scalar() == 0
++    engine.dispose()
++
++
++def test_stamp_existing_database_preserves_rows(tmp_path):
++    db_path = tmp_path / "existing.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    Base.metadata.create_all(engine)
++    with engine.begin() as connection:
++        connection.execute(text(
++            "INSERT INTO pengguna (nama, nama_pengguna, kata_sandi_hash, peran, aktif, dibuat_pada) "
++            "VALUES ('Admin Lama', 'admin_lama', 'hash', 'admin', 1, '2026-01-01 00:00:00')"
++        ))
++
++    from migrations.env import stamp_verified_database
++
++    stamp_verified_database(alembic_config(database_url), "0001_baseline")
++
++    with engine.connect() as connection:
++        row = connection.execute(text(
++            "SELECT nama_pengguna FROM pengguna WHERE nama_pengguna = 'admin_lama'"
++        )).scalar_one()
++        version = connection.execute(text(
++            "SELECT version_num FROM alembic_version"
++        )).scalar_one()
++    assert row == "admin_lama"
++    assert version == "0001_baseline"
++    engine.dispose()
++
++
++def test_stamp_rejects_schema_mismatch(tmp_path):
++    db_path = tmp_path / "mismatch.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    with engine.begin() as connection:
++        connection.execute(text("CREATE TABLE pengguna (id INTEGER PRIMARY KEY)"))
++    engine.dispose()
++
++    from migrations.env import stamp_verified_database
++
++    with pytest.raises(RuntimeError, match="Schema mismatch"):
++        stamp_verified_database(alembic_config(database_url), "0001_baseline")
++
++
++def test_stamp_rejects_structurally_incompatible_pengguna_table(tmp_path):
++    db_path = tmp_path / "structural-mismatch.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    Base.metadata.create_all(engine)
++    with engine.begin() as connection:
++        connection.execute(text("DROP TABLE pengguna"))
++        connection.execute(text(
++            "CREATE TABLE pengguna ("
++            "id INTEGER, "
++            "nama VARCHAR(101) NOT NULL, "
++            "nama_pengguna VARCHAR(50) NOT NULL, "
++            "kata_sandi_hash VARCHAR(100) NOT NULL, "
++            "peran VARCHAR(10) NOT NULL, "
++            "aktif BOOLEAN NOT NULL, "
++            "dibuat_pada DATETIME NOT NULL"
++            ")"
++        ))
++        connection.execute(text("CREATE INDEX extra_pengguna_index ON pengguna (nama)"))
++    engine.dispose()
++
++    from migrations.env import stamp_verified_database
++
++    with pytest.raises(RuntimeError, match="Schema mismatch"):
++        stamp_verified_database(alembic_config(database_url), "0001_baseline")
++
++
++def test_upgrade_head_is_repeatable(tmp_path):
++    db_path = tmp_path / "repeat.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    config = alembic_config(database_url)
++    command.upgrade(config, "head")
++    command.upgrade(config, "head")
++
++    engine = create_engine(database_url)
++    inspector = inspect(engine)
++    assert set(Base.metadata.tables).issubset(set(inspector.get_table_names()))
++    engine.dispose()

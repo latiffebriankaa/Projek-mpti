@@ -1,0 +1,106 @@
+# Task 4 fix round 1 snapshot diff (no Git repository)
+--- backend/app/routers/model.py
++++ backend/app/routers/model.py
+@@ -45,6 +45,7 @@
+         if (
+             job and job.status == "succeeded"
+             and math.isfinite(map50) and map50 >= config.TRAINING_MAP50_THRESHOLD
++            and version.artifact_path
+             and Path(version.artifact_path).is_file()
+         ):
+             candidate = version
+--- backend/app/services/model_training.py
++++ backend/app/services/model_training.py
+@@ -391,7 +391,7 @@
+         job.artifact_path = str(immutable_candidate.resolve())
+         job.error = None
+         job.selesai_pada = datetime.now()
+-        _switch_active_version(db, version)
++        db.commit()
+         return True
+     except Exception as exc:
+         db.rollback()
+--- backend/tests/test_model_activation.py
++++ backend/tests/test_model_activation.py
+@@ -8,6 +8,7 @@
+ from app import config
+ from app.database import SessionLocal
+ from app.models import ModelVersion, Produk, TrainingJob
++from app.routers import model as model_router
+ from app.services import deteksi, model_training
+ 
+ 
+@@ -74,6 +75,73 @@
+         db.close()
+ 
+ 
++def test_training_candidate_waits_for_staff_activation(client, admin, monkeypatch, tmp_path):
++    model_path = tmp_path / "best.pt"
++    model_path.write_bytes(b"active")
++    active_artifact = tmp_path / "active-version.pt"
++    active_artifact.write_bytes(b"active")
++    monkeypatch.setattr(config, "MODEL_PATH", model_path)
++    monkeypatch.setattr(config, "MODEL_CANDIDATES_DIR", tmp_path / "candidates")
++    reloads = []
++    monkeypatch.setattr(model_training, "reload_active_model", lambda: reloads.append(True))
++    db = SessionLocal()
++    job_ids = []
++    try:
++        active = _version(
++            db, name="worker-active", path=active_artifact, active=True, metrics={"map50": 0.9},
++        )
++        job = TrainingJob(status="evaluating", progress=90)
++        db.add(job)
++        db.commit()
++        job_ids.append(job.id)
++        candidate_path = tmp_path / "trained-candidate.pt"
++        candidate_path.write_bytes(b"candidate")
++
++        assert model_training.aktifkan_kandidat(
++            db, job.id, str(candidate_path), {"map50": 0.95}, known_classes=["new_product"],
++        ) is True
++
++        db.refresh(job)
++        db.refresh(active)
++        candidate = db.query(ModelVersion).filter_by(training_job_id=job.id).one()
++        assert job.status == "succeeded"
++        assert active.aktif is True
++        assert candidate.aktif is False
++        assert model_path.read_bytes() == b"active"
++        assert reloads == []
++        status = client.get("/api/model/status", headers=admin)
++        assert status.status_code == 200
++        assert status.json()["candidate_version"]["id"] == candidate.id
++    finally:
++        if job_ids:
++            db.execute(delete(ModelVersion).where(ModelVersion.training_job_id.in_(job_ids)))
++        _cleanup(db, ("worker-active",), job_ids)
++        db.close()
++
++
++def test_model_status_handles_candidate_without_artifact_path():
++    candidate = types.SimpleNamespace(
++        aktif=False,
++        metrics={"map50": 0.95},
++        training_job_id=1,
++        artifact_path=None,
++    )
++
++    class FakeDB:
++        def scalar(self, query):
++            return None
++
++        def scalars(self, query):
++            return [candidate]
++
++        def get(self, entity, identity):
++            return types.SimpleNamespace(status="succeeded")
++
++    result = model_router.status(u=types.SimpleNamespace(), db=FakeDB())
++
++    assert result["candidate_version"] is None
++
++
+ def test_activation_reloads_model_without_process_restart(client, admin, monkeypatch, tmp_path):
+     model_path = tmp_path / "best.pt"
+     model_path.write_bytes(b"old")

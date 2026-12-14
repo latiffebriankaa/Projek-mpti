@@ -1,0 +1,245 @@
+# Payment Task 2 fix round 1 snapshot diff (no Git repository)
+--- README.md
++++ README.md
+@@ -83,7 +83,7 @@
+ - Deteksi dengan keyakinan rendah atau kelas tak dikenal ditampilkan untuk ditinjau dan tidak otomatis masuk ke keranjang.
+ - Fondasi pembayaran: transaksi Snap tercatat sebagai pending, stok ditahan tanpa dikurangi, pembayaran tunai tetap berjalan, dan layar admin membedakan status pending.
+ - Adapter checkout Snap Sandbox, session checkout persisten untuk retry idempotensi, dan migrasi additive `0005_midtrans_snap_session`.
+-- Seluruh perubahan saat ini lulus **75 tes backend**; build frontend lulus.
++- Seluruh perubahan saat ini lulus **79 tes backend**; build frontend lulus.
+ 
+ Belum diselesaikan:
+ 
+--- backend/app/models/entities.py
++++ backend/app/models/entities.py
+@@ -105,6 +105,7 @@
+     kedaluwarsa_pada: Mapped[datetime] = mapped_column(DateTime)
+     snap_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+     snap_redirect_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
++    snap_session_status: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+     jenis_pembayaran: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+     provider_transaksi_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+     dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+--- backend/app/routers/transaksi.py
++++ backend/app/routers/transaksi.py
+@@ -1,12 +1,12 @@
+ from datetime import date, datetime, timedelta
+ 
+ from fastapi import APIRouter, Depends, Header, HTTPException
+-from sqlalchemy import select
++from sqlalchemy import select, update
+ from sqlalchemy.orm import Session
+ 
+ from ..database import get_db
+ from ..deps import hanya_admin, pengguna_aktif
+-from ..models import Pengguna, Transaksi
++from ..models import Pembayaran, Pengguna, Transaksi
+ from ..schemas import BatalIn, SnapCheckoutResponse, TransaksiIn
+ from ..services import pembayaran_midtrans
+ from ..services import transaksi as svc
+@@ -29,29 +29,52 @@
+     if not (pembayaran.snap_token and pembayaran.snap_redirect_url):
+         if pembayaran.status != "menunggu" or transaksi.status != "menunggu_pembayaran":
+             raise HTTPException(409, "Pembayaran Snap tidak lagi menunggu checkout")
+-        try:
+-            session = pembayaran_midtrans.buat_snap(
+-                pembayaran.provider_order_id,
+-                pembayaran.jumlah,
+-                [
+-                    {
+-                        "id": str(detail.produk_id),
+-                        "price": detail.harga_satuan,
+-                        "quantity": detail.jumlah,
+-                        "name": detail.produk.nama,
+-                    }
+-                    for detail in transaksi.detail
+-                ],
++        order_id, amount = pembayaran.provider_order_id, pembayaran.jumlah
++        item_details = [
++            {
++                "id": str(detail.produk_id),
++                "price": detail.harga_satuan,
++                "quantity": detail.jumlah,
++                "name": detail.produk.nama,
++            }
++            for detail in transaksi.detail
++        ]
++        claim = db.execute(
++            update(Pembayaran)
++            .where(
++                Pembayaran.id == pembayaran.id,
++                Pembayaran.snap_session_status.is_(None),
+             )
+-        except pembayaran_midtrans.MidtransConfigurationError as exc:
+-            raise HTTPException(503, str(exc)) from exc
+-        except pembayaran_midtrans.MidtransProviderError as exc:
+-            raise HTTPException(502, str(exc)) from exc
++            .values(snap_session_status="meminta")
++        )
++        db.commit()
++        if claim.rowcount != 1:
++            db.refresh(pembayaran)
++            if not (pembayaran.snap_token and pembayaran.snap_redirect_url):
++                raise HTTPException(
++                    409,
++                    "Checkout Snap sedang diproses atau perlu verifikasi; checkout ulang ditahan.",
++                )
++        else:
++            try:
++                session = pembayaran_midtrans.buat_snap(order_id, amount, item_details)
++            except pembayaran_midtrans.MidtransConfigurationError as exc:
++                pembayaran.snap_session_status = None
++                db.commit()
++                raise HTTPException(503, str(exc)) from exc
++            except pembayaran_midtrans.MidtransProviderError as exc:
++                pembayaran.snap_session_status = "perlu_verifikasi"
++                db.commit()
++                raise HTTPException(
++                    502,
++                    "Hasil checkout Midtrans belum dapat dipastikan; pembayaran tetap menunggu verifikasi.",
++                ) from exc
+ 
+-        pembayaran.snap_token = session.token
+-        pembayaran.snap_redirect_url = session.redirect_url
+-        db.commit()
+-        db.refresh(pembayaran)
++            pembayaran.snap_token = session.token
++            pembayaran.snap_redirect_url = session.redirect_url
++            pembayaran.snap_session_status = "tersedia"
++            db.commit()
++            db.refresh(pembayaran)
+ 
+     response = {
+         **svc.serialisasi(transaksi),
+--- backend/migrations/versions/0005_midtrans_snap_session.py
++++ backend/migrations/versions/0005_midtrans_snap_session.py
+@@ -19,11 +19,15 @@
+         op.add_column("pembayaran", sa.Column("snap_token", sa.String(length=255), nullable=True))
+     if "snap_redirect_url" not in columns:
+         op.add_column("pembayaran", sa.Column("snap_redirect_url", sa.String(length=500), nullable=True))
++    if "snap_session_status" not in columns:
++        op.add_column("pembayaran", sa.Column("snap_session_status", sa.String(length=24), nullable=True))
+ 
+ 
+ def downgrade() -> None:
+     columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("pembayaran")}
+     if "snap_redirect_url" in columns:
+         op.drop_column("pembayaran", "snap_redirect_url")
++    if "snap_session_status" in columns:
++        op.drop_column("pembayaran", "snap_session_status")
+     if "snap_token" in columns:
+         op.drop_column("pembayaran", "snap_token")
+--- backend/tests/test_midtrans_provider.py
++++ backend/tests/test_midtrans_provider.py
+@@ -5,7 +5,11 @@
+ 
+ import pytest
+ 
++from app.database import SessionLocal
++from app.models import Pembayaran, Pengguna, ReservasiStok, Transaksi
++from app.schemas import TransaksiIn
+ from app.services import pembayaran_midtrans
++from app.services import transaksi as transaksi_svc
+ 
+ 
+ BACKEND_DIR = Path(__file__).resolve().parents[1]
+@@ -250,3 +254,89 @@
+     product = next(item for item in client.get("/api/produk", headers=kasir).json() if item["id"] == product_id)
+     assert product["stok"] == 8
+     assert product["tertahan"] == 2
++
++
++def test_timeout_marks_checkout_for_verification_and_retry_does_not_call_provider(
++    client, kasir, buat_produk, monkeypatch
++):
++    product_id = buat_produk("uji_midtrans_timeout", 1400)["id"]
++    calls = []
++
++    def timeout(order_id, *_args):
++        calls.append(order_id)
++        raise pembayaran_midtrans.MidtransProviderError("timeout fake-server-secret")
++
++    monkeypatch.setattr(pembayaran_midtrans, "buat_snap", timeout)
++    headers = {**kasir, "Idempotency-Key": "midtrans-timeout-key-1"}
++    payload = {"item": [{"produk_id": product_id, "jumlah": 2}], "metode_bayar": "midtrans_snap"}
++
++    first = client.post("/api/transaksi", headers=headers, json=payload)
++    retry = client.post("/api/transaksi", headers=headers, json=payload)
++
++    assert first.status_code == 502
++    assert "fake-server-secret" not in first.text
++    assert "verifikasi" in first.json()["detail"].lower()
++    assert retry.status_code == 409
++    assert calls and len(calls) == 1
++    with SessionLocal() as db:
++        payment = db.query(Pembayaran).filter_by(provider_order_id=calls[0]).one()
++        assert payment.snap_session_status == "perlu_verifikasi"
++        assert payment.transaksi.status == "menunggu_pembayaran"
++        assert db.query(ReservasiStok).filter_by(transaksi_id=payment.transaksi_id).count() == 1
++
++
++def test_requesting_checkout_after_process_crash_refuses_a_second_provider_call(
++    client, kasir, buat_produk, monkeypatch
++):
++    product_id = buat_produk("uji_midtrans_crash", 1400)["id"]
++    key = "midtrans-crash-key-1"
++    payload = {"item": [{"produk_id": product_id, "jumlah": 1}], "metode_bayar": "midtrans_snap"}
++    with SessionLocal() as db:
++        cashier = db.query(Pengguna).filter_by(nama_pengguna="kasir").one()
++        transaction = transaksi_svc.buat(db, cashier, TransaksiIn.model_validate(payload), key)
++        payment = transaction.pembayaran
++        payment.snap_session_status = "meminta"
++        db.commit()
++
++    calls = []
++    monkeypatch.setattr(
++        pembayaran_midtrans,
++        "buat_snap",
++        lambda *args: calls.append(args) or pembayaran_midtrans.SnapSession("token", "https://sandbox.example"),
++    )
++
++    response = client.post(
++        "/api/transaksi",
++        headers={**kasir, "Idempotency-Key": key},
++        json=payload,
++    )
++
++    assert response.status_code == 409
++    assert calls == []
++    with SessionLocal() as db:
++        payment = db.get(Pembayaran, payment.id)
++        assert payment.snap_session_status == "meminta"
++
++
++def test_concurrent_retry_during_provider_call_cannot_claim_again(
++    client, kasir, buat_produk, monkeypatch
++):
++    product_id = buat_produk("uji_midtrans_concurrent", 1400)["id"]
++    calls = []
++    concurrent_responses = []
++    headers = {**kasir, "Idempotency-Key": "midtrans-concurrent-key"}
++    payload = {"item": [{"produk_id": product_id, "jumlah": 1}], "metode_bayar": "midtrans_snap"}
++
++    def create_snap(*args):
++        calls.append(args)
++        if len(calls) == 1:
++            concurrent_responses.append(client.post("/api/transaksi", headers=headers, json=payload))
++        return pembayaran_midtrans.SnapSession("snap-token", "https://sandbox.example/checkout")
++
++    monkeypatch.setattr(pembayaran_midtrans, "buat_snap", create_snap)
++
++    response = client.post("/api/transaksi", headers=headers, json=payload)
++
++    assert response.status_code == 201
++    assert len(calls) == 1
++    assert concurrent_responses[0].status_code == 409
+--- docker-compose.yml
++++ docker-compose.yml
+@@ -39,6 +39,7 @@
+       KV_MIDTRANS_SERVER_KEY: ${KV_MIDTRANS_SERVER_KEY:-}
+       KV_MIDTRANS_CLIENT_KEY: ${KV_MIDTRANS_CLIENT_KEY:-}
+       KV_MIDTRANS_IS_PRODUCTION: ${KV_MIDTRANS_IS_PRODUCTION:-0}
++      KV_MIDTRANS_SNAP_EXPIRY_MINUTES: ${KV_MIDTRANS_SNAP_EXPIRY_MINUTES:-15}
+     volumes:
+       - uploads:/data
+       - ./frontend/dist:/app/frontend/dist:ro

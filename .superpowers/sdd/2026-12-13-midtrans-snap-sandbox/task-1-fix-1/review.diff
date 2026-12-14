@@ -1,0 +1,142 @@
+# Payment Task 1 fix round 1 snapshot diff (no Git repository)
+--- backend/app/services/transaksi.py
++++ backend/app/services/transaksi.py
+@@ -70,11 +70,15 @@
+ 
+     try:
+         reservasi.bersihkan(db)
++        produk_terkunci = {
++            pid: db.scalar(select(Produk).where(Produk.id == pid).with_for_update())
++            for pid in sorted(gabung)
++        }
+         lain = reservasi.peta_tertahan(db, kecuali_sesi=data.sesi)
+         total = 0
+         baris = []
+         for pid, v in gabung.items():
+-            p = db.scalar(select(Produk).where(Produk.id == pid).with_for_update())
++            p = produk_terkunci[pid]
+             if not p or not p.aktif:
+                 raise HTTPException(404, f"Produk dengan id {pid} tidak ditemukan atau nonaktif")
+             tahan_lain = lain.get(pid, 0)
+--- backend/tests/test_payment_state.py
++++ backend/tests/test_payment_state.py
+@@ -1,10 +1,12 @@
+ from datetime import datetime, timedelta
+ 
+ import pytest
++from sqlalchemy import event
+ 
+ from app import config
+-from app.database import SessionLocal
++from app.database import SessionLocal, engine
+ from app.models import Pembayaran, ReservasiStok
++from app.services import reservasi
+ 
+ 
+ @pytest.fixture
+@@ -80,6 +82,42 @@
+     assert _stok(client, kasir, product["id"]) == 5
+ 
+ 
++def test_snap_locks_products_in_order_before_reading_holds(client, kasir, buat_produk, monkeypatch):
++    products = [buat_produk("uji_snap_lock_a"), buat_produk("uji_snap_lock_b")]
++    product_ids = sorted(product["id"] for product in products)
++    locked_products = []
++
++    def catat_pilihan_produk(_connection, _cursor, statement, parameters, _context, _executemany):
++        sql = statement.lower()
++        if "from produk" in sql and "where produk.id =" in sql:
++            locked_products.append(parameters[0])
++
++    event.listen(engine, "before_cursor_execute", catat_pilihan_produk)
++    peta_asli = reservasi.peta_tertahan
++
++    def verifikasi_produk_terkunci(db, kecuali_sesi=None):
++        assert locked_products[-len(product_ids):] == product_ids
++        return peta_asli(db, kecuali_sesi=kecuali_sesi)
++
++    monkeypatch.setattr(reservasi, "peta_tertahan", verifikasi_produk_terkunci)
++    try:
++        response = client.post(
++            "/api/transaksi",
++            headers=kasir,
++            json={
++                "item": [
++                    {"produk_id": product_ids[1], "jumlah": 1},
++                    {"produk_id": product_ids[0], "jumlah": 1},
++                ],
++                "metode_bayar": "midtrans_snap",
++            },
++        )
++    finally:
++        event.remove(engine, "before_cursor_execute", catat_pilihan_produk)
++
++    assert response.status_code == 201, response.text
++
++
+ def test_snap_idempotent_retry_reuses_payment_and_stock_hold(client, admin, kasir, buat_produk):
+     product = buat_produk("uji_snap_idempotent")
+     headers = {**kasir, "Idempotency-Key": "snap-payment-retry-1"}
+--- frontend/src/staff/Transaksi.jsx
++++ frontend/src/staff/Transaksi.jsx
+@@ -2,6 +2,19 @@
+ import { api, isoHari, kodeTrx, rupiah, tgl } from "../api";
+ import { Galat, Modal } from "../components/Umum";
+ import { useAuth } from "../auth";
++
++const metodeBayar = (metode) => ({
++  tunai: "Tunai",
++  qris_simulasi: "QRIS",
++  midtrans_snap: "Midtrans Snap",
++}[metode] || metode);
++
++const statusPembayaran = (status) => ({
++  menunggu: "Menunggu",
++  berhasil: "Berhasil",
++  gagal: "Gagal",
++  kedaluwarsa: "Kedaluwarsa",
++}[status] || status);
+ 
+ export default function Transaksi() {
+   const { pengguna } = useAuth();
+@@ -27,7 +40,8 @@
+         <label>Dari<input className="isian" type="date" value={dari} onChange={(e) => setDari(e.target.value)} /></label>
+         <label>Sampai<input className="isian" type="date" value={sampai} onChange={(e) => setSampai(e.target.value)} /></label>
+         <label>Status<select className="isian" value={status} onChange={(e) => setStatus(e.target.value)}>
+-          <option value="">Semua</option><option value="selesai">Selesai</option><option value="batal">Dibatalkan</option></select></label>
++          <option value="">Semua</option><option value="menunggu_pembayaran">Menunggu pembayaran</option>
++          <option value="selesai">Selesai</option><option value="batal">Dibatalkan</option></select></label>
+       </div>
+       <Galat pesan={galat} />
+       <div className="kartu tabel-bungkus">
+@@ -37,8 +51,9 @@
+             {daftar.map((t) => (
+               <tr key={t.id} className="bisa-klik" onClick={() => setDetail(t)}>
+                 <td><b>{kodeTrx(t.id)}</b></td><td>{tgl(t.waktu)}</td><td>{t.kasir}</td>
+-                <td>{t.metode_bayar === "tunai" ? "Tunai" : "QRIS"}</td><td className="kn">{rupiah(t.total)}</td>
+-                <td>{t.status === "batal" ? <em className="lencana">Dibatalkan</em> : "Selesai"}</td>
++                <td>{metodeBayar(t.metode_bayar)}</td><td className="kn">{rupiah(t.total)}</td>
++                <td>{t.status === "batal" ? <em className="lencana">Dibatalkan</em>
++                  : t.status === "menunggu_pembayaran" ? <em className="lencana">Menunggu pembayaran</em> : "Selesai"}</td>
+               </tr>
+             ))}
+             {daftar.length === 0 && <tr><td colSpan="6" className="redup">Tidak ada transaksi pada rentang ini.</td></tr>}
+@@ -60,7 +75,8 @@
+   }
+   return (
+     <Modal judul={`Transaksi ${kodeTrx(t.id)}`} tutup={tutup} lebar={520}>
+-      <p className="redup">{tgl(t.waktu)} · kasir {t.kasir} · {t.metode_bayar === "tunai" ? "Tunai" : "QRIS"}</p>
++      <p className="redup">{tgl(t.waktu)} · kasir {t.kasir} · {metodeBayar(t.metode_bayar)}</p>
++      {t.pembayaran && <p className="redup">Status pembayaran: {statusPembayaran(t.pembayaran.status)}</p>}
+       <table className="tabel kecil-tabel">
+         <thead><tr><th>Item</th><th className="kn">Jml</th><th className="kn">Harga</th><th className="kn">Subtotal</th></tr></thead>
+         <tbody>{t.item.map((i, n) => <tr key={n}><td>{i.nama}</td><td className="kn">{i.jumlah}</td><td className="kn">{rupiah(i.harga_satuan)}</td><td className="kn">{rupiah(i.subtotal)}</td></tr>)}</tbody>
+@@ -69,7 +85,7 @@
+       </table>
+       {t.status === "batal" && <div className="galat">Dibatalkan: {t.alasan_batal} ({tgl(t.waktu_batal)})</div>}
+       <Galat pesan={galat} />
+-      {admin && t.status !== "batal" && (buka ? (
++      {admin && t.status === "selesai" && (buka ? (
+         <form className="form" onSubmit={batal}>
+           <label>Alasan pembatalan<input className="isian" value={alasan} onChange={(e) => setAlasan(e.target.value)} minLength={3} maxLength={200} required autoFocus /></label>
+           <small>Stok barang akan dikembalikan otomatis.</small>

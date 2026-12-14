@@ -1,0 +1,178 @@
+"""Definisi tabel basis data (lihat bagian 7 dokumen Rincian Proyek).
+
+Catatan: uang disimpan sebagai bilangan bulat dalam rupiah.
+"""
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from ..database import Base
+
+
+def sekarang() -> datetime:
+    return datetime.now()
+
+
+class Pengguna(Base):
+    __tablename__ = "pengguna"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nama: Mapped[str] = mapped_column(String(100))
+    nama_pengguna: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    kata_sandi_hash: Mapped[str] = mapped_column(String(100))
+    peran: Mapped[str] = mapped_column(String(10), default="kasir")  # kasir | admin
+    aktif: Mapped[bool] = mapped_column(Boolean, default=True)
+    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+
+
+class Produk(Base):
+    __tablename__ = "produk"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nama: Mapped[str] = mapped_column(String(100))
+    # Harus sama persis dengan nama kelas pada model YOLO
+    nama_kelas: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    kategori: Mapped[str] = mapped_column(String(50), default="Lainnya")
+    harga: Mapped[int] = mapped_column(Integer, default=0)
+    stok: Mapped[int] = mapped_column(Integer, default=0)
+    stok_minimum: Mapped[int] = mapped_column(Integer, default=0)
+    foto: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    aktif: Mapped[bool] = mapped_column(Boolean, default=True)
+    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+
+
+class Transaksi(Base):
+    __tablename__ = "transaksi"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    waktu: Mapped[datetime] = mapped_column(DateTime, default=sekarang, index=True)
+    kasir_id: Mapped[int] = mapped_column(ForeignKey("pengguna.id"))
+    subtotal: Mapped[int] = mapped_column(Integer, default=0)
+    diskon: Mapped[int] = mapped_column(Integer, default=0)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    metode_bayar: Mapped[str] = mapped_column(String(20), default="tunai")  # tunai | qris_simulasi
+    uang_diterima: Mapped[int] = mapped_column(Integer, default=0)
+    kembalian: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(10), default="selesai")  # selesai | batal
+    alasan_batal: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    dibatalkan_oleh: Mapped[Optional[int]] = mapped_column(ForeignKey("pengguna.id"), nullable=True)
+    waktu_batal: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    kasir: Mapped["Pengguna"] = relationship(foreign_keys=[kasir_id])
+    detail: Mapped[list["DetailTransaksi"]] = relationship(
+        back_populates="transaksi", cascade="all, delete-orphan", order_by="DetailTransaksi.id"
+    )
+
+
+class IdempotensiTransaksi(Base):
+    __tablename__ = "idempotensi_transaksi"
+
+    kunci: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pengguna_id: Mapped[int] = mapped_column(ForeignKey("pengguna.id"), primary_key=True)
+    transaksi_id: Mapped[int] = mapped_column(ForeignKey("transaksi.id"), unique=True)
+    permintaan_hash: Mapped[str] = mapped_column(String(64))
+
+
+class DetailTransaksi(Base):
+    __tablename__ = "detail_transaksi"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    transaksi_id: Mapped[int] = mapped_column(ForeignKey("transaksi.id"))
+    produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
+    jumlah: Mapped[int] = mapped_column(Integer)
+    # Disalin dari harga produk saat transaksi agar riwayat tidak berubah bila harga diubah
+    harga_satuan: Mapped[int] = mapped_column(Integer)
+    subtotal: Mapped[int] = mapped_column(Integer)
+    sumber: Mapped[str] = mapped_column(String(20), default="manual")  # deteksi | manual | tombol_cepat
+
+    transaksi: Mapped["Transaksi"] = relationship(back_populates="detail")
+    produk: Mapped["Produk"] = relationship()
+
+
+class RiwayatDeteksi(Base):
+    __tablename__ = "riwayat_deteksi"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    waktu: Mapped[datetime] = mapped_column(DateTime, default=sekarang, index=True)
+    kasir_id: Mapped[int] = mapped_column(ForeignKey("pengguna.id"))
+    transaksi_id: Mapped[Optional[int]] = mapped_column(ForeignKey("transaksi.id"), nullable=True)
+    foto: Mapped[str] = mapped_column(String(200))  # alamat URL foto, mis. /uploads/deteksi/xxx.jpg
+    mode: Mapped[str] = mapped_column(String(10), default="simulasi")
+    hasil_deteksi: Mapped[list] = mapped_column(JSON, default=list)   # keluaran model (kotak mentah)
+    hasil_akhir: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)  # isi transaksi setelah koreksi kasir
+    waktu_proses_ms: Mapped[int] = mapped_column(Integer, default=0)
+    dipakai_latih: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    kasir: Mapped["Pengguna"] = relationship()
+
+
+class SampelLatih(Base):
+    __tablename__ = "sampel_latih"
+    __table_args__ = (
+        Index("ix_sampel_latih_produk_split", "produk_id", "split"),
+        Index("ix_sampel_latih_produk_capture", "produk_id", "capture_group"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
+    foto_path: Mapped[str] = mapped_column(String(255))
+    capture_group: Mapped[str] = mapped_column(String(64))
+    kotak_x1: Mapped[float] = mapped_column(Float)
+    kotak_y1: Mapped[float] = mapped_column(Float)
+    kotak_x2: Mapped[float] = mapped_column(Float)
+    kotak_y2: Mapped[float] = mapped_column(Float)
+    split: Mapped[str] = mapped_column(String(5))
+    label_status: Mapped[str] = mapped_column(String(10), default="valid")
+    dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+
+    produk: Mapped["Produk"] = relationship()
+
+
+class PergerakanStok(Base):
+    __tablename__ = "pergerakan_stok"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
+    jenis: Mapped[str] = mapped_column(String(15))  # masuk | penjualan | pembatalan | penyesuaian
+    jumlah: Mapped[int] = mapped_column(Integer)  # positif = bertambah, negatif = berkurang
+    stok_setelah: Mapped[int] = mapped_column(Integer)
+    referensi: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    catatan: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    pengguna_id: Mapped[Optional[int]] = mapped_column(ForeignKey("pengguna.id"), nullable=True)
+    waktu: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+
+    produk: Mapped["Produk"] = relationship()
+    pengguna: Mapped[Optional["Pengguna"]] = relationship()
+
+
+class LogAktivitas(Base):
+    __tablename__ = "log_aktivitas"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pengguna_id: Mapped[Optional[int]] = mapped_column(ForeignKey("pengguna.id"), nullable=True)
+    aksi: Mapped[str] = mapped_column(String(40))
+    objek: Mapped[str] = mapped_column(String(40))
+    objek_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    detail: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    waktu: Mapped[datetime] = mapped_column(DateTime, default=sekarang, index=True)
+
+    pengguna: Mapped[Optional["Pengguna"]] = relationship()
+
+
+class ReservasiStok(Base):
+    """Stok yang sedang 'tertahan' oleh keranjang yang belum dibayar.
+
+    Stok sebenarnya (produk.stok) baru berkurang saat pembayaran dikonfirmasi. Baris yang
+    tidak diperbarui lebih dari TAHAN_MENIT dianggap kedaluwarsa dan diabaikan/dihapus.
+    """
+    __tablename__ = "reservasi_stok"
+    __table_args__ = (UniqueConstraint("sesi", "produk_id", name="uq_reservasi_sesi_produk"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sesi: Mapped[str] = mapped_column(String(64), index=True)
+    produk_id: Mapped[int] = mapped_column(ForeignKey("produk.id"), index=True)
+    jumlah: Mapped[int] = mapped_column(Integer)
+    kasir_id: Mapped[int] = mapped_column(ForeignKey("pengguna.id"))
+    diperbarui: Mapped[datetime] = mapped_column(DateTime, default=sekarang, index=True)

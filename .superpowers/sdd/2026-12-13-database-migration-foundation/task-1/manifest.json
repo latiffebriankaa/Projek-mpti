@@ -1,0 +1,46 @@
+[
+  {
+    "path": "README.md",
+    "existed": true
+  },
+  {
+    "path": "backend/Dockerfile",
+    "existed": true
+  },
+  {
+    "path": "backend/alembic.ini",
+    "existed": false
+  },
+  {
+    "path": "backend/app/main.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/migrate.py",
+    "existed": false
+  },
+  {
+    "path": "backend/migrations/env.py",
+    "existed": false
+  },
+  {
+    "path": "backend/migrations/script.py.mako",
+    "existed": false
+  },
+  {
+    "path": "backend/migrations/versions/0001_baseline.py",
+    "existed": false
+  },
+  {
+    "path": "backend/requirements.txt",
+    "existed": true
+  },
+  {
+    "path": "backend/tests/conftest.py",
+    "existed": true
+  },
+  {
+    "path": "backend/tests/test_migrations.py",
+    "existed": false
+  }
+]

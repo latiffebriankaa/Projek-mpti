@@ -1,0 +1,22 @@
+[
+  {
+    "path": "README.md",
+    "existed": true
+  },
+  {
+    "path": "backend/Dockerfile",
+    "existed": true
+  },
+  {
+    "path": "backend/app/main.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/migrate.py",
+    "existed": false
+  },
+  {
+    "path": "backend/tests/test_migrations.py",
+    "existed": true
+  }
+]

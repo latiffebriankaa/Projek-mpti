@@ -1,0 +1,110 @@
+[
+  {
+    "path": "backend/Dockerfile",
+    "existed": true
+  },
+  {
+    "path": "backend/app/config.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/detector/yolo_detector.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/main.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/models/__init__.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/models/entities.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/routers/deteksi.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/routers/model.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/schemas/__init__.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/services/deteksi.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/services/model_training.py",
+    "existed": false
+  },
+  {
+    "path": "backend/app/services/training_data.py",
+    "existed": false
+  },
+  {
+    "path": "backend/app/training_worker.py",
+    "existed": false
+  },
+  {
+    "path": "backend/migrations/versions/0002_training_samples.py",
+    "existed": false
+  },
+  {
+    "path": "backend/tests/test_model_activation.py",
+    "existed": false
+  },
+  {
+    "path": "backend/tests/test_training_data.py",
+    "existed": false
+  },
+  {
+    "path": "backend/tests/test_training_jobs.py",
+    "existed": false
+  },
+  {
+    "path": "docker-compose.yml",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/App.jsx",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/api.js",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/components/LabelKotak.jsx",
+    "existed": false
+  },
+  {
+    "path": "frontend/src/pages/Scan.jsx",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/staff/Deteksi.jsx",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/staff/Layout.jsx",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/staff/Pelatihan.jsx",
+    "existed": false
+  },
+  {
+    "path": "training/evaluate.py",
+    "existed": true
+  },
+  {
+    "path": "training/train.py",
+    "existed": true
+  }
+]

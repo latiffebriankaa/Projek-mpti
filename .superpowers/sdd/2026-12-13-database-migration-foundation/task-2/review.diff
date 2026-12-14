@@ -1,0 +1,185 @@
+# Task 2 snapshot diff (no Git repository)
+--- README.md
++++ README.md
+@@ -13,6 +13,7 @@
+ ## Menjalankan lokal (tanpa Docker, SQLite)
+     # 1. Backend
+     cd backend && pip install -r requirements.txt
++    python -m app.migrate upgrade
+     uvicorn app.main:app --reload          # http://localhost:8000 (akun development: admin/admin123, kasir/kasir123)
+     pytest -q
+ 
+@@ -36,6 +37,20 @@
+ 4. `docker compose up -d --build`
+ 5. Masuk memakai password akun awal dari `.env`, lalu ganti sandi. Setelah akun asli dibuat, set `SEED_AWAL=0`.
+ 
++### Instalasi lama
++
++Sebelum upgrade aplikasi, hentikan backend dan buat backup database yang dapat dipulihkan
++(misalnya salin file SQLite, atau gunakan `pg_dump` untuk PostgreSQL). Jalankan perintah
++berikut dari direktori `backend` dengan `KV_DATABASE_URL` yang menunjuk ke database lama:
++
++    python -m app.migrate stamp
++    python -m app.migrate upgrade
++
++Perintah `stamp` memeriksa bahwa tabel, kolom, tipe, indeks, dan foreign key cocok dengan
++baseline sebelum mencatat revisi awal. Perintah ini tidak membuat ulang tabel atau mengubah
++baris yang ada. Jika pemeriksaan gagal, jangan lanjutkan upgrade; pulihkan backup atau
++selesaikan ketidakcocokan skema terlebih dahulu. Database baru cukup menjalankan `upgrade`.
++
+ ## Memakai Supabase
+ Isi `KV_DATABASE_URL` di `.env` dengan alamat pooler Supabase (wilayah Singapura), lalu hapus layanan `db`
+ dari `docker-compose.yml` (dan `depends_on`-nya). Autentikasi tetap memakai JWT milik aplikasi.
+--- backend/Dockerfile
++++ backend/Dockerfile
+@@ -9,8 +9,10 @@
+       pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu && pip install ultralytics; \
+     fi
+ COPY backend/app ./backend/app
++COPY backend/migrations ./backend/migrations
++COPY backend/alembic.ini ./backend/alembic.ini
+ COPY models ./models
+ ENV KV_DATA_DIR=/data KV_FRONTEND_DIR=/app/frontend/dist
+ WORKDIR /app/backend
+ EXPOSE 8000
+-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
++CMD ["sh", "-c", "python -m app.migrate upgrade && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers"]
+--- backend/app/main.py
++++ backend/app/main.py
+@@ -6,14 +6,13 @@
+ from fastapi.staticfiles import StaticFiles
+ 
+ from . import config, models  # noqa: F401
+-from .database import Base, SessionLocal, engine
++from .database import SessionLocal, engine
+ from .routers import auth, deteksi, keranjang, laporan, model, pengguna, produk, stok, transaksi
+ from .seed import isi_awal
+ 
+ 
+ @asynccontextmanager
+ async def lifespan(app):
+-    Base.metadata.create_all(engine)
+     if config.SEED_AWAL:
+         with SessionLocal() as db:
+             isi_awal(db)
+--- /dev/null
++++ backend/app/migrate.py
+@@ -0,0 +1,29 @@
++import argparse
++from pathlib import Path
++
++from alembic import command
++from alembic.config import Config
++
++from .config import DATABASE_URL
++
++
++BACKEND_DIR = Path(__file__).resolve().parents[1]
++
++
++def main():
++    parser = argparse.ArgumentParser(description="Manage KasirVision database migrations")
++    parser.add_argument("action", choices=("upgrade", "stamp"))
++    action = parser.parse_args().action
++
++    config = Config(str(BACKEND_DIR / "alembic.ini"))
++    config.attributes["database_url"] = DATABASE_URL
++    if action == "upgrade":
++        command.upgrade(config, "head")
++    else:
++        from migrations.env import stamp_verified_database
++
++        stamp_verified_database(config)
++
++
++if __name__ == "__main__":
++    main()
+--- backend/tests/test_migrations.py
++++ backend/tests/test_migrations.py
+@@ -1,4 +1,7 @@
++import os
+ from pathlib import Path
++import subprocess
++import sys
+ 
+ import pytest
+ from alembic import command
+@@ -9,6 +12,78 @@
+ 
+ 
+ BACKEND_DIR = Path(__file__).resolve().parents[1]
++
++
++def run_migration_cli(database_url: str, data_dir: Path, action: str = "upgrade"):
++    env = os.environ.copy()
++    env["KV_DATABASE_URL"] = database_url
++    env["KV_DATA_DIR"] = str(data_dir)
++    return subprocess.run(
++        [sys.executable, "-m", "app.migrate", action],
++        cwd=BACKEND_DIR,
++        env=env,
++        capture_output=True,
++        text=True,
++    )
++
++
++def test_migration_cli_upgrades_database(tmp_path):
++    db_path = tmp_path / "cli.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++
++    result = run_migration_cli(database_url, tmp_path)
++
++    assert result.returncode == 0, result.stderr
++    engine = create_engine(database_url)
++    with engine.connect() as connection:
++        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_baseline"
++    engine.dispose()
++
++
++def test_migration_cli_propagates_migration_failure(tmp_path):
++    db_path = tmp_path / "incompatible.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    with engine.begin() as connection:
++        connection.execute(text("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)"))
++    engine.dispose()
++
++    result = run_migration_cli(database_url, tmp_path)
++
++    assert result.returncode != 0
++    assert "Existing database has tables" in result.stderr
++
++
++def test_migration_cli_stamps_verified_existing_database(tmp_path):
++    db_path = tmp_path / "legacy.db"
++    database_url = f"sqlite:///{db_path.as_posix()}"
++    engine = create_engine(database_url)
++    Base.metadata.create_all(engine)
++    with engine.begin() as connection:
++        connection.execute(text(
++            "INSERT INTO pengguna (nama, nama_pengguna, kata_sandi_hash, peran, aktif, dibuat_pada) "
++            "VALUES ('Admin Lama', 'admin_lama', 'hash', 'admin', 1, '2026-01-01 00:00:00')"
++        ))
++    engine.dispose()
++
++    result = run_migration_cli(database_url, tmp_path, "stamp")
++
++    assert result.returncode == 0, result.stderr
++    engine = create_engine(database_url)
++    with engine.connect() as connection:
++        assert connection.execute(text(
++            "SELECT nama_pengguna FROM pengguna WHERE nama_pengguna = 'admin_lama'"
++        )).scalar_one() == "admin_lama"
++        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_baseline"
++    engine.dispose()
++
++
++def test_docker_migrates_before_starting_uvicorn():
++    dockerfile = (BACKEND_DIR / "Dockerfile").read_text(encoding="utf-8")
++
++    assert "COPY backend/migrations ./backend/migrations" in dockerfile
++    assert "COPY backend/alembic.ini ./backend/alembic.ini" in dockerfile
++    assert 'CMD ["sh", "-c", "python -m app.migrate upgrade && exec uvicorn ' in dockerfile
+ 
+ 
+ def alembic_config(database_url: str) -> Config:

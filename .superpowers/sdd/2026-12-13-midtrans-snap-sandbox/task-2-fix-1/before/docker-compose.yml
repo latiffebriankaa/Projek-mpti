@@ -1,0 +1,79 @@
+# Jalankan:  cp .env.example .env  (isi nilainya)  lalu  docker compose up -d --build
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kasirvision
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: kasirvision
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kasirvision"]
+      interval: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        INSTALL_YOLO: ${INSTALL_YOLO:-0}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      # Untuk Supabase: kosongkan layanan db dan isi KV_DATABASE_URL dengan alamat pooler dari Supabase
+      KV_DATABASE_URL: ${KV_DATABASE_URL:-postgresql://kasirvision:${DB_PASSWORD}@db:5432/kasirvision}
+      KV_APP_ENV: ${APP_ENV:-production}
+      KV_SECRET_KEY: ${SECRET_KEY}
+      KV_DETEKSI_MODE: ${DETEKSI_MODE:-simulasi}
+      KV_MODEL_PATH: /app/models/best.pt
+      KV_SEED_AWAL: ${SEED_AWAL:-1}
+      KV_SEED_ADMIN_USER: ${SEED_ADMIN_USER:-admin}
+      KV_SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD}
+      KV_SEED_KASIR_USER: ${SEED_KASIR_USER:-kasir}
+      KV_SEED_KASIR_PASSWORD: ${SEED_KASIR_PASSWORD}
+      KV_NAMA_TOKO: ${NAMA_TOKO:-KasirVision}
+      KV_CORS_ORIGINS: https://${DOMAIN}
+      KV_MIDTRANS_SERVER_KEY: ${KV_MIDTRANS_SERVER_KEY:-}
+      KV_MIDTRANS_CLIENT_KEY: ${KV_MIDTRANS_CLIENT_KEY:-}
+      KV_MIDTRANS_IS_PRODUCTION: ${KV_MIDTRANS_IS_PRODUCTION:-0}
+    volumes:
+      - uploads:/data
+      - ./frontend/dist:/app/frontend/dist:ro
+      - ./models:/app/models:ro
+
+  training-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        INSTALL_YOLO: ${INSTALL_YOLO:-0}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      KV_DATABASE_URL: ${KV_DATABASE_URL:-postgresql://kasirvision:${DB_PASSWORD}@db:5432/kasirvision}
+      KV_APP_ENV: ${APP_ENV:-production}
+      KV_DATA_DIR: /data
+      KV_MODEL_PATH: /app/models/best.pt
+    command: ["python", "-m", "app.training_worker"]
+    volumes:
+      - uploads:/data
+      - ./models:/app/models
+
+  caddy:      # HTTPS otomatis (wajib agar kamera bisa dipakai di peramban)
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [backend]
+    ports: ["80:80", "443:443"]
+    environment: {DOMAIN: "${DOMAIN}"}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  pgdata:
+  uploads:
+  caddy_data:

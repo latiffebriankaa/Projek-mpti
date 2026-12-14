@@ -1,0 +1,191 @@
+# Supplemental Task 4 diff hunks reconstructed from pre-edit context
+
+diff --git a/backend/app/services/model_training.py b/backend/app/services/model_training.py
+@@ -15,2 +15,3 @@
+ from .. import config
++from ..detector.yolo_detector import MODEL_LOCK, reload_active_model
+ from ..models import ModelVersion, Produk, SampelLatih, TrainingJob
+@@ -228,3 +229,22 @@ def ensure_active_version(db: Session) -> Optional[ModelVersion]:
+     db.commit()
+     return active
+ 
++def restore_active_version(db: Session) -> bool:
++    active = db.scalar(
++        select(ModelVersion).where(ModelVersion.aktif.is_(True)).order_by(ModelVersion.id.desc())
++    )
++    if not active or not active.artifact_path or not Path(active.artifact_path).is_file():
++        return False
++    source = Path(active.artifact_path)
++    config.MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
++    temporary = config.MODEL_PATH.with_suffix(f"{config.MODEL_PATH.suffix}.{uuid.uuid4().hex}.tmp")
++    with MODEL_LOCK:
++        try:
++            if source.resolve() != config.MODEL_PATH.resolve():
++                shutil.copy2(source, temporary)
++                os.replace(temporary, config.MODEL_PATH)
++            reload_active_model()
++            return True
++        finally:
++            temporary.unlink(missing_ok=True)
++
+@@ -235,29 +260,59 @@
+-def rollback_active_version(db: Session, version_id: int) -> bool:
+-    target = db.get(ModelVersion, version_id)
+-    if not target or not target.artifact_path:
+-        return False
+-    target_path = Path(target.artifact_path)
+-    if not target_path.is_file():
+-        return False
+-    config.MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+-    backup = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".rollback.tmp")
+-    if config.MODEL_PATH.is_file():
+-        shutil.copy2(config.MODEL_PATH, backup)
+-    temporary = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".tmp")
+-    shutil.copy2(target_path, temporary)
+-    try:
+-        os.replace(temporary, config.MODEL_PATH)
+-        for version in db.scalars(select(ModelVersion).where(ModelVersion.aktif.is_(True))).all():
+-            version.aktif = False
+-        target.aktif = True
+-        db.commit()
+-        if backup.is_file():
+-            backup.unlink(missing_ok=True)
+-        return True
+-    except Exception:
+-        db.rollback()
+-        if backup.is_file():
+-            os.replace(backup, config.MODEL_PATH)
+-        raise
++def _switch_active_version(db: Session, target: ModelVersion) -> bool:
++    config.MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
++    backup = config.MODEL_PATH.with_suffix(f"{config.MODEL_PATH.suffix}.{uuid.uuid4().hex}.backup")
++    temporary = config.MODEL_PATH.with_suffix(f"{config.MODEL_PATH.suffix}.{uuid.uuid4().hex}.tmp")
++    with MODEL_LOCK:
++        had_active_file = config.MODEL_PATH.is_file()
++        try:
++            if had_active_file:
++                shutil.copy2(config.MODEL_PATH, backup)
++            shutil.copy2(target.artifact_path, temporary)
++            os.replace(temporary, config.MODEL_PATH)
++            reload_active_model()
++            for version in db.scalars(select(ModelVersion).where(ModelVersion.aktif.is_(True))).all():
++                version.aktif = False
++            target.aktif = True
++            db.commit()
++            return True
++        except Exception:
++            db.rollback()
++            if backup.is_file():
++                os.replace(backup, config.MODEL_PATH)
++            elif not had_active_file:
++                config.MODEL_PATH.unlink(missing_ok=True)
++            try:
++                reload_active_model()
++            except Exception:
++                pass
++            raise
++        finally:
++            temporary.unlink(missing_ok=True)
++            backup.unlink(missing_ok=True)
++
++def activate_model_version(db: Session, version_id: int) -> bool:
++    target = db.get(ModelVersion, version_id)
++    if not target:
++        raise LookupError("Versi model tidak ditemukan")
++    metrics = _normalize_metrics(dict(target.metrics or {}))
++    try:
++        map50 = float(metrics.get("map50", -1))
++    except (TypeError, ValueError):
++        map50 = -1
++    job = db.get(TrainingJob, target.training_job_id) if target.training_job_id else None
++    if (
++        not math.isfinite(map50)
++        or map50 < config.TRAINING_MAP50_THRESHOLD
++        or not job
++        or job.status != "succeeded"
++    ):
++        raise ValueError("Kandidat belum berhasil melewati evaluasi")
++    if not target.artifact_path or not Path(target.artifact_path).is_file():
++        raise FileNotFoundError("Artefak versi model tidak ditemukan")
++    return _switch_active_version(db, target)
++
++def rollback_active_version(db: Session, version_id: int) -> bool:
++    target = db.get(ModelVersion, version_id)
++    if not target or not target.artifact_path or not Path(target.artifact_path).is_file():
++        return False
++    return _switch_active_version(db, target)
+@@ -285,2 +335,6 @@
+-    map50 = float(metrics.get("map50", -1))
+-    if map50 < config.TRAINING_MAP50_THRESHOLD:
++    try:
++        map50 = float(metrics.get("map50", -1))
++    except (TypeError, ValueError):
++        map50 = -1
++    if not math.isfinite(map50) or map50 < config.TRAINING_MAP50_THRESHOLD:
+@@ -359,11 +409,3 @@
+-    backup_active = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".activation-backup.tmp")
+-    if config.MODEL_PATH.is_file():
+-        shutil.copy2(config.MODEL_PATH, backup_active)
+-    temporary_active = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".tmp")
+     try:
+-        shutil.copy2(immutable_candidate, temporary_active)
+-        os.replace(temporary_active, config.MODEL_PATH)
+-        for version in active_versions:
+-            version.aktif = False
+         combined_classes = sorted(set(previous_known_classes).union(known_classes or []))
+         version = ModelVersion(
+@@ -373,1 +423,1 @@
+-            aktif=True,
++            aktif=False,
+@@ -382,2 +432,3 @@
+         )
+         db.add(version)
++        db.flush()
+@@ -397,5 +448,4 @@
+-        db.commit()
+-        backup_active.unlink(missing_ok=True)
++        _switch_active_version(db, version)
+         return True
+     except Exception as exc:
+         db.rollback()
+-        if backup_active.is_file():
+-            os.replace(backup_active, config.MODEL_PATH)
+@@ -406,5 +456,3 @@
+-                failed_job.error = f"Database activation commit failed: {exc}"
++                failed_job.error = f"Model activation failed: {exc}"
+
+diff --git a/frontend/src/kiosk.jsx b/frontend/src/kiosk.jsx
+@@ -37,1 +37,2 @@ const terapkanDeteksi = useCallback((hasil, foto) => {
+-    setDeteksi({ riwayat_id: hasil.riwayat_id, foto, lebar: hasil.lebar, tinggi: hasil.tinggi, kotak: hasil.kotak, mode: hasil.mode });
++    setDeteksi({ riwayat_id: hasil.riwayat_id, foto, lebar: hasil.lebar, tinggi: hasil.tinggi,
++      kotak: hasil.kotak, perlu_tinjau: hasil.perlu_tinjau || [], mode: hasil.mode });
+
+diff --git a/backend/tests/test_training_jobs.py b/backend/tests/test_training_jobs.py
+@@ -121,4 +121,6 @@
+-def test_dataset_rejects_invalid_normalized_box(monkeypatch, tmp_path):
++def test_dataset_rejects_invalid_normalized_box(client, monkeypatch, tmp_path):
+     db = SessionLocal()
+     try:
++        db.execute(delete(SampelLatih))
++        db.commit()
+         monkeypatch.setattr(model_training.config, "FOTO_LATIH_DIR", tmp_path)
+@@ -148,2 +150,4 @@
+     finally:
++        db.execute(delete(SampelLatih))
++        db.commit()
+         db.close()
+@@ -155,8 +157,6 @@
+-def test_dataset_rejects_inactive_stored_sample(monkeypatch, tmp_path):
++def test_dataset_rejects_inactive_stored_sample(client, monkeypatch, tmp_path):
+     db = SessionLocal()
+     try:
+-        db.execute(delete(SampelLatih).where(
+-            SampelLatih.capture_group.like("invalid-box-group-%")
+-        ))
++        db.execute(delete(SampelLatih))
+         db.commit()
+@@ -201,2 +203,4 @@
+     finally:
++        db.execute(delete(SampelLatih))
++        db.commit()
+         db.close()

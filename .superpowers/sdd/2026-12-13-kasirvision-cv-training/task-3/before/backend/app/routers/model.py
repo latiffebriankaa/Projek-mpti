@@ -1,0 +1,68 @@
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+
+from .. import config
+from ..database import get_db
+from ..deps import hanya_admin, pengguna_aktif
+from ..models import Pengguna, Produk, SampelLatih
+from ..schemas import KotakLatih
+from ..services.training_data import kesiapan_dataset, simpan_sampel
+
+router = APIRouter(prefix="/api/model", tags=["model"])
+
+
+@router.get("/status")
+def status(u: Pengguna = Depends(pengguna_aktif)):
+    return {"mode": config.DETEKSI_MODE, "model_ada": config.MODEL_PATH.exists(),
+            "ambang_terima": config.AMBANG_TERIMA, "ambang_ragu": config.AMBANG_RAGU}
+
+
+@router.post("/sampel", status_code=201)
+async def unggah_sampel(
+    foto: UploadFile = File(...),
+    produk_id: int = Form(...),
+    kotak: str = Form(...),
+    capture_group: Optional[str] = Form(default=None),
+    u: Pengguna = Depends(hanya_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        kotak_data = KotakLatih.model_validate({"kotak": json.loads(kotak)})
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "Kotak harus berisi empat koordinat ternormalisasi yang valid") from exc
+
+    if capture_group is not None and (
+        not capture_group or len(capture_group) > 64 or not re.fullmatch(r"[A-Za-z0-9_-]+", capture_group)
+    ):
+        raise HTTPException(422, "capture_group hanya boleh berisi huruf, angka, garis bawah, dan tanda hubung (maksimal 64)")
+    capture_group = capture_group or uuid.uuid4().hex
+
+    produk = db.get(Produk, produk_id)
+    if not produk or not produk.aktif:
+        raise HTTPException(404, "Produk tidak ditemukan atau nonaktif")
+
+    data = await foto.read(config.MAKS_UKURAN_FOTO + 1)
+    return simpan_sampel(db, produk, data, foto.content_type or "", kotak_data.kotak, capture_group)
+
+
+@router.get("/dataset")
+def dataset(u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+    return kesiapan_dataset(db)
+
+
+@router.get("/sampel/{sampel_id}/foto")
+def foto_sampel(sampel_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+    sample = db.get(SampelLatih, sampel_id)
+    if not sample or Path(sample.foto_path).name != sample.foto_path:
+        raise HTTPException(404, "Foto sampel tidak ditemukan")
+    path = config.FOTO_LATIH_DIR / sample.foto_path
+    if not path.is_file():
+        raise HTTPException(404, "Foto sampel tidak ditemukan")
+    return FileResponse(path)

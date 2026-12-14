@@ -1,0 +1,556 @@
+# Task 3 fix round 1 snapshot diff (no Git repository)
+--- backend/app/config.py
++++ backend/app/config.py
+@@ -58,6 +58,7 @@
+ TRAINING_RUNS_DIR = Path(_env("TRAINING_RUNS_DIR", str(DATA_DIR / "runs")))
+ TRAINING_MAP50_THRESHOLD = float(_env("TRAINING_MAP50_THRESHOLD", "0.85"))
+ TRAINING_EPOCHS = int(_env("TRAINING_EPOCHS", "80"))
++TRAINING_MODEL = _env("TRAINING_MODEL", "yolov8s.pt")
+ AMBANG_TERIMA = float(_env("AMBANG_TERIMA", "0.5"))  # kotak di bawah nilai ini dibuang
+ AMBANG_RAGU = float(_env("AMBANG_RAGU", "0.7"))      # item di bawah nilai ini ditandai "ragu"
+ 
+--- backend/app/main.py
++++ backend/app/main.py
+@@ -16,6 +16,9 @@
+     if config.SEED_AWAL:
+         with SessionLocal() as db:
+             isi_awal(db)
++    with SessionLocal() as db:
++        from .services.model_training import ensure_active_version
++        ensure_active_version(db)
+     yield
+ 
+ 
+--- backend/app/models/entities.py
++++ backend/app/models/entities.py
+@@ -160,6 +160,7 @@
+     artifact_path: Mapped[str] = mapped_column(String(255))
+     aktif: Mapped[bool] = mapped_column(Boolean, default=False)
+     metrics: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
++    known_classes: Mapped[Optional[list]] = mapped_column(JSON, nullable=True, default=list)
+     dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+ 
+ 
+--- backend/app/routers/model.py
++++ backend/app/routers/model.py
+@@ -16,7 +16,11 @@
+ from ..schemas import KotakLatih
+ from ..services.training_data import kesiapan_dataset, simpan_sampel
+ from ..models import TrainingJob
+-from ..services.model_training import jalankan_job
++from ..services.model_training import (
++    ensure_active_version,
++    pastikan_ada_kelas_baru,
++    rollback_active_version,
++)
+ 
+ router = APIRouter(prefix="/api/model", tags=["model"])
+ 
+@@ -62,8 +66,14 @@
+ 
+ @router.post("/latih", status_code=202)
+ def latih(u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+-    if not kesiapan_dataset(db)["siap"]:
++    dataset = kesiapan_dataset(db)
++    if not dataset["siap"]:
+         raise HTTPException(409, "Dataset belum siap untuk dilatih")
++
++    ensure_active_version(db)
++    dataset_classes = [item["nama_kelas"] for item in dataset["kelas"]]
++    if not pastikan_ada_kelas_baru(db, dataset_classes):
++        raise HTTPException(409, "Model aktif sudah mengenal semua kelas dataset")
+ 
+     queued = db.scalar(
+         select(TrainingJob)
+@@ -95,6 +105,13 @@
+     }
+ 
+ 
++@router.post("/versi/{version_id}/rollback")
++def rollback_versi(version_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
++    if not rollback_active_version(db, version_id):
++        raise HTTPException(404, "Versi model atau artefak tidak ditemukan")
++    return {"aktif": True, "versi_id": version_id}
++
++
+ @router.get("/sampel/{sampel_id}/foto")
+ def foto_sampel(sampel_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+     sample = db.get(SampelLatih, sampel_id)
+--- backend/app/services/model_training.py
++++ backend/app/services/model_training.py
+@@ -1,4 +1,6 @@
+ import hashlib
++import importlib.util
++import math
+ import os
+ import shutil
+ import uuid
+@@ -44,16 +46,6 @@
+ 
+ 
+ def siapkan_dataset(db: Session, job_id: int) -> dict:
+-    readiness = kesiapan_dataset(db)
+-    if not readiness["siap"]:
+-        raise RuntimeError("Dataset belum siap untuk dilatih")
+-
+-    job_dir = config.TRAINING_RUNS_DIR / str(job_id)
+-    data_dir = job_dir / "dataset"
+-    for split in ("train", "val", "test"):
+-        (data_dir / "images" / split).mkdir(parents=True, exist_ok=True)
+-        (data_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+-
+     rows = db.execute(
+         select(SampelLatih, Produk)
+         .join(Produk, SampelLatih.produk_id == Produk.id)
+@@ -63,6 +55,40 @@
+         )
+         .order_by(Produk.id, SampelLatih.id)
+     ).all()
++
++    for sample, product in rows:
++        if not product or not product.aktif:
++            raise RuntimeError("Sampel memiliki produk_id yang tidak aktif")
++        if not product.nama_kelas or not product.nama_kelas.strip():
++            raise RuntimeError("Sampel memiliki nama kelas produk yang tidak valid")
++        if sample.label_status != "valid":
++            raise RuntimeError("Sampel memiliki label_status yang tidak valid")
++        coordinates = (
++            sample.kotak_x1,
++            sample.kotak_y1,
++            sample.kotak_x2,
++            sample.kotak_y2,
++        )
++        if not all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in coordinates):
++            raise RuntimeError("Sampel memiliki kotak dengan koordinat tidak berhingga")
++        x1, y1, x2, y2 = (float(value) for value in coordinates)
++        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
++            raise RuntimeError("Sampel memiliki kotak bounds yang tidak terurut atau tidak ternormalisasi")
++
++    readiness = kesiapan_dataset(db)
++    if not readiness["siap"]:
++        raise RuntimeError("Dataset belum siap untuk dilatih")
++
++    ensure_active_version(db)
++    dataset_classes = sorted({product.nama_kelas for _, product in rows})
++    if not pastikan_ada_kelas_baru(db, dataset_classes):
++        raise RuntimeError("Tidak ada kelas baru untuk dilatih")
++
++    job_dir = config.TRAINING_RUNS_DIR / str(job_id)
++    data_dir = job_dir / "dataset"
++    for split in ("train", "val", "test"):
++        (data_dir / "images" / split).mkdir(parents=True, exist_ok=True)
++        (data_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+ 
+     products = []
+     product_ids = sorted({product.id for _, product in rows})
+@@ -159,11 +185,80 @@
+     return metrics
+ 
+ 
++def ensure_active_version(db: Session) -> Optional[ModelVersion]:
++    active = db.scalar(select(ModelVersion).where(ModelVersion.aktif.is_(True)).order_by(ModelVersion.id.desc()))
++    if active:
++        if active.known_classes is None:
++            active.known_classes = []
++            db.commit()
++        return active
++
++    if not config.MODEL_PATH.is_file():
++        return None
++
++    existing_versions = db.scalars(select(ModelVersion)).all()
++    numeric_versions = [int(v.versi) for v in existing_versions if v.versi.isdigit()]
++    version_number = max(numeric_versions, default=0) + 1
++    immutable_dir = config.MODEL_CANDIDATES_DIR / f"v{version_number}"
++    immutable_dir.mkdir(parents=True, exist_ok=True)
++    immutable_path = immutable_dir / "best.pt"
++    shutil.copy2(config.MODEL_PATH, immutable_path)
++    active = ModelVersion(
++        versi=str(version_number),
++        artifact_path=str(immutable_path.resolve()),
++        aktif=True,
++        metrics=None,
++        known_classes=[],
++    )
++    db.add(active)
++    db.commit()
++    return active
++
++
++def pastikan_ada_kelas_baru(db: Session, dataset_classes: list[str]) -> bool:
++    active = ensure_active_version(db)
++    if active is None:
++        return True
++    known = set(active.known_classes or [])
++    return bool(set(dataset_classes) - known)
++
++
++def rollback_active_version(db: Session, version_id: int) -> bool:
++    target = db.get(ModelVersion, version_id)
++    if not target or not target.artifact_path:
++        return False
++    target_path = Path(target.artifact_path)
++    if not target_path.is_file():
++        return False
++
++    config.MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
++    backup = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".rollback.tmp")
++    if config.MODEL_PATH.is_file():
++        shutil.copy2(config.MODEL_PATH, backup)
++    temporary = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".tmp")
++    shutil.copy2(target_path, temporary)
++    try:
++        os.replace(temporary, config.MODEL_PATH)
++        for version in db.scalars(select(ModelVersion).where(ModelVersion.aktif.is_(True))).all():
++            version.aktif = False
++        target.aktif = True
++        db.commit()
++        if backup.is_file():
++            backup.unlink(missing_ok=True)
++        return True
++    except Exception:
++        db.rollback()
++        if backup.is_file():
++            os.replace(backup, config.MODEL_PATH)
++        raise
++
++
+ def aktifkan_kandidat(
+     db: Session,
+     job_id: int,
+     candidate_path: str,
+     metrics: dict,
++    known_classes: Optional[list[str]] = None,
+ ) -> bool:
+     job = db.get(TrainingJob, job_id)
+     if not job:
+@@ -193,8 +288,12 @@
+     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+     config.MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+ 
+-    for version in db.scalars(select(ModelVersion).where(ModelVersion.aktif.is_(True))).all():
+-        version.aktif = False
++    ensure_active_version(db)
++    active_versions = db.scalars(select(ModelVersion).where(ModelVersion.aktif.is_(True))).all()
++    previous_known_classes = []
++    for version in active_versions:
++        previous_known_classes.extend(version.known_classes or [])
++
+     existing_versions = db.scalars(select(ModelVersion)).all()
+     numeric_versions = [
+         int(version.versi) for version in existing_versions if version.versi.isdigit()
+@@ -204,25 +303,50 @@
+     candidate_dir.mkdir(parents=True, exist_ok=True)
+     immutable_candidate = candidate_dir / "best.pt"
+     shutil.copy2(candidate, immutable_candidate)
++
++    backup_active = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".activation-backup.tmp")
++    if config.MODEL_PATH.is_file():
++        shutil.copy2(config.MODEL_PATH, backup_active)
+     temporary_active = config.MODEL_PATH.with_suffix(config.MODEL_PATH.suffix + ".tmp")
+     shutil.copy2(immutable_candidate, temporary_active)
+     os.replace(temporary_active, config.MODEL_PATH)
+-    version = ModelVersion(
+-        training_job_id=job.id,
+-        versi=str(next_number),
+-        artifact_path=str(immutable_candidate.resolve()),
+-        aktif=True,
+-        metrics=metrics,
+-    )
+-    db.add(version)
+-    job.status = "succeeded"
+-    job.progress = 100
+-    job.metrics = metrics
+-    job.artifact_path = str(immutable_candidate.resolve())
+-    job.error = None
+-    job.selesai_pada = datetime.now()
+-    db.commit()
+-    return True
++    try:
++        for version in active_versions:
++            version.aktif = False
++        combined_classes = sorted(set(previous_known_classes).union(known_classes or []))
++        version = ModelVersion(
++            training_job_id=job.id,
++            versi=str(next_number),
++            artifact_path=str(immutable_candidate.resolve()),
++            aktif=True,
++            metrics=metrics,
++            known_classes=combined_classes,
++        )
++        db.add(version)
++        job.status = "succeeded"
++        job.progress = 100
++        job.metrics = metrics
++        job.artifact_path = str(immutable_candidate.resolve())
++        job.error = None
++        job.selesai_pada = datetime.now()
++        db.commit()
++        backup_active.unlink(missing_ok=True)
++        return True
++    except Exception as exc:
++        db.rollback()
++        if backup_active.is_file():
++            os.replace(backup_active, config.MODEL_PATH)
++        try:
++            failed_job = db.get(TrainingJob, job_id)
++            if failed_job:
++                failed_job.status = "failed"
++                failed_job.progress = 100
++                failed_job.error = f"Database activation commit failed: {exc}"
++                failed_job.selesai_pada = datetime.now()
++                db.commit()
++        except Exception:
++            db.rollback()
++        raise
+ 
+ 
+ def jalankan_job(db: Session, job_id: int, trainer: Optional[Callable] = None) -> bool:
+@@ -247,7 +371,13 @@
+         job.status = "evaluating"
+         job.progress = 90
+         db.commit()
+-        return aktifkan_kandidat(db, job.id, candidate_path, metrics)
++        return aktifkan_kandidat(
++            db,
++            job.id,
++            candidate_path,
++            metrics,
++            known_classes=dataset["classes"],
++        )
+     except Exception as exc:
+         job.status = "failed"
+         job.progress = 100
+@@ -259,27 +389,31 @@
+ 
+ class _UltralyticsTrainer:
+     def train(self, data: str, project: str, epochs: int) -> str:
+-        from ultralytics import YOLO
+-
+-        result = YOLO("yolov8n.pt").train(
++        helper = _load_training_helper("train")
++        result = helper.train_model(
+             data=data,
++            model=config.TRAINING_MODEL,
+             epochs=epochs,
+             imgsz=640,
++            batch=16,
++            name="candidate",
+             project=project,
+-            name="candidate",
+-            patience=20,
+-            exist_ok=True,
+         )
+         return str(Path(project) / "candidate" / "weights" / "best.pt")
+ 
+     def evaluate(self, model: str, data: str) -> dict:
+-        from ultralytics import YOLO
+-
+-        result = YOLO(model).val(data=data, split="test", imgsz=640)
+-        box = result.box
+-        return {
+-            "map50": float(box.map50),
+-            "map": float(box.map),
+-            "precision": float(box.mp),
+-            "recall": float(box.mr),
+-        }
++        helper = _load_training_helper("evaluate")
++        return helper.evaluate_model(model=model, data=data, imgsz=640)
++
++
++def _load_training_helper(script_name: str):
++    script_path = config.ROOT_DIR / "training" / f"{script_name}.py"
++    spec = importlib.util.spec_from_file_location(
++        f"kasirvision_{script_name}",
++        script_path,
++    )
++    if spec is None or spec.loader is None:
++        raise RuntimeError(f"Training helper tidak ditemukan: {script_path}")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
+--- backend/migrations/versions/0003_training_jobs.py
++++ backend/migrations/versions/0003_training_jobs.py
+@@ -43,11 +43,16 @@
+             sa.Column("artifact_path", sa.String(length=255), nullable=False),
+             sa.Column("aktif", sa.Boolean(), nullable=False),
+             sa.Column("metrics", sa.JSON(), nullable=True),
++            sa.Column("known_classes", sa.JSON(), nullable=True),
+             sa.Column("dibuat_pada", sa.DateTime(), nullable=False),
+             sa.UniqueConstraint("versi", name="uq_model_versions_versi"),
+         )
+         op.create_index("ix_model_versions_training_job_id", "model_versions", ["training_job_id"])
+         op.create_index("ix_model_versions_active", "model_versions", ["aktif"])
++    else:
++        model_columns = {column["name"] for column in inspector.get_columns("model_versions")}
++        if "known_classes" not in model_columns:
++            op.add_column("model_versions", sa.Column("known_classes", sa.JSON(), nullable=True))
+ 
+ 
+ def downgrade() -> None:
+--- backend/tests/test_training_jobs.py
++++ backend/tests/test_training_jobs.py
+@@ -116,3 +116,125 @@
+         assert active.aktif is True
+     finally:
+         db.close()
++
++
++def test_dataset_rejects_invalid_normalized_box(monkeypatch, tmp_path):
++    db = SessionLocal()
++    try:
++        monkeypatch.setattr(model_training.config, "FOTO_LATIH_DIR", tmp_path)
++        monkeypatch.setattr(model_training.config, "TRAINING_RUNS_DIR", tmp_path / "runs")
++        produk = Produk(nama="invalid-box", nama_kelas="invalid-box", harga=1000, stok=5)
++        db.add(produk)
++        db.flush()
++        source = tmp_path / "valid.jpg"
++        source.write_bytes(foto())
++        for index, split in enumerate(("train", "val", "test")):
++            db.add(SampelLatih(
++                produk_id=produk.id,
++                foto_path=source.name,
++                capture_group=f"invalid-box-group-{index}",
++                kotak_x1=0.8 if index == 0 else 0.1,
++                kotak_y1=0.1,
++                kotak_x2=0.2 if index == 0 else 0.9,
++                kotak_y2=0.9,
++                split=split,
++                label_status="valid",
++            ))
++        db.commit()
++
++        with pytest.raises(RuntimeError, match="kotak|bounds|bounds"):
++            model_training.siapkan_dataset(db, 999)
++    finally:
++        db.close()
++
++
++def test_database_commit_failure_restores_active_model(monkeypatch, tmp_path):
++    db = SessionLocal()
++    try:
++        from app.models import ModelVersion
++
++        active_path = tmp_path / "active.pt"
++        candidate_path = tmp_path / "candidate.pt"
++        active_path.write_bytes(b"old-active")
++        candidate_path.write_bytes(b"new-candidate")
++        monkeypatch.setattr(model_training.config, "MODELS_DIR", tmp_path)
++        monkeypatch.setattr(model_training.config, "MODEL_PATH", active_path)
++        monkeypatch.setattr(model_training.config, "MODEL_CANDIDATES_DIR", tmp_path / "candidates")
++
++        active = ModelVersion(
++            versi="restore-active",
++            artifact_path=str(tmp_path / "old-version.pt"),
++            aktif=True,
++            metrics={"map50": 0.90},
++            known_classes=["known"],
++        )
++        db.add(active)
++        job = TrainingJob(status="evaluating", progress=90)
++        db.add(job)
++        db.commit()
++
++        original_commit = db.commit
++
++        def failing_commit():
++            raise RuntimeError("database commit failed")
++
++        monkeypatch.setattr(db, "commit", failing_commit)
++        with pytest.raises(RuntimeError, match="database commit failed"):
++            model_training.aktifkan_kandidat(
++                db, job.id, str(candidate_path), {"map50": 0.90},
++            )
++
++        assert active_path.read_bytes() == b"old-active"
++        db.rollback()
++        db.expire_all()
++        assert db.get(ModelVersion, active.id).aktif is True
++    finally:
++        db.close()
++
++
++def test_existing_active_model_is_registered_immutably(monkeypatch, tmp_path):
++    db = SessionLocal()
++    try:
++        from app.models import ModelVersion
++
++        db.query(ModelVersion).delete()
++        db.commit()
++        active_path = tmp_path / "best.pt"
++        candidate_dir = tmp_path / "candidates"
++        active_path.write_bytes(b"deployed-model")
++        monkeypatch.setattr(model_training.config, "MODEL_PATH", active_path)
++        monkeypatch.setattr(model_training.config, "MODELS_DIR", tmp_path)
++        monkeypatch.setattr(model_training.config, "MODEL_CANDIDATES_DIR", candidate_dir)
++
++        version = model_training.ensure_active_version(db)
++
++        assert version is not None
++        assert version.aktif is True
++        assert version.known_classes == []
++        assert Path(version.artifact_path).read_bytes() == b"deployed-model"
++    finally:
++        db.close()
++
++
++def test_no_new_classes_marks_job_failed(monkeypatch, tmp_path):
++    db = SessionLocal()
++    try:
++        from app.models import ModelVersion
++
++        active = ModelVersion(
++            versi="known-classes",
++            artifact_path=str(tmp_path / "active.pt"),
++            aktif=True,
++            metrics={"map50": 0.90},
++            known_classes=["susu", "roti"],
++        )
++        db.add(active)
++        job = TrainingJob(status="queued", progress=0)
++        db.add(job)
++        db.commit()
++
++        result = model_training.pastikan_ada_kelas_baru(db, ["susu", "roti"])
++
++        assert result is False
++    finally:
++        db.close()
+--- training/evaluate.py
++++ training/evaluate.py
+@@ -8,8 +8,8 @@
+ from ultralytics import YOLO
+ 
+ 
+-def evaluate_model(model, data):
+-    metrics = YOLO(model).val(data=data, split="test", imgsz=640)
++def evaluate_model(model, data, imgsz=640):
++    metrics = YOLO(model).val(data=data, split="test", imgsz=imgsz)
+     return {
+         "map50": float(metrics.box.map50),
+         "map": float(metrics.box.map),
+--- training/train.py
++++ training/train.py
+@@ -10,9 +10,9 @@
+ from ultralytics import YOLO
+ 
+ 
+-def train_model(data, model="yolov8n.pt", epochs=80, imgsz=640, batch=16, name="kasirvision"):
++def train_model(data, model="yolov8s.pt", epochs=80, imgsz=640, batch=16, name="kasirvision", project="runs"):
+     return YOLO(model).train(data=data, epochs=epochs, imgsz=imgsz, batch=batch,
+-                             project="runs", name=name, patience=20, exist_ok=True)
++                             project=project, name=name, patience=20, exist_ok=True)
+ 
+ 
+ def main():
+@@ -24,8 +24,8 @@
+     a.add_argument("--batch", type=int, default=16)
+     a.add_argument("--name", default="kasirvision")
+     a = a.parse_args()
+-    YOLO(a.model).train(data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
+-                        project="runs", name=a.name, patience=20, exist_ok=True)
++    train_model(a.data, model=a.model, epochs=a.epochs, imgsz=a.imgsz,
++                batch=a.batch, name=a.name, project="runs")
+ 
+ 
+ if __name__ == "__main__":

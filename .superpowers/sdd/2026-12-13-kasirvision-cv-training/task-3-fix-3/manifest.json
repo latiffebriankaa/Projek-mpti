@@ -1,0 +1,82 @@
+[
+  {
+    "path": "backend/Dockerfile",
+    "existed": true
+  },
+  {
+    "path": "backend/app/config.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/database.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/detector/yolo_detector.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/main.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/models/__init__.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/models/entities.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/routers/model.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/services/deteksi.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/services/model_training.py",
+    "existed": true
+  },
+  {
+    "path": "backend/app/training_worker.py",
+    "existed": true
+  },
+  {
+    "path": "backend/migrations/versions/0003_training_jobs.py",
+    "existed": true
+  },
+  {
+    "path": "backend/tests/test_migrations.py",
+    "existed": true
+  },
+  {
+    "path": "backend/tests/test_model_activation.py",
+    "existed": false
+  },
+  {
+    "path": "backend/tests/test_training_jobs.py",
+    "existed": true
+  },
+  {
+    "path": "docker-compose.yml",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/pages/Scan.jsx",
+    "existed": true
+  },
+  {
+    "path": "frontend/src/staff/Deteksi.jsx",
+    "existed": true
+  },
+  {
+    "path": "training/evaluate.py",
+    "existed": true
+  },
+  {
+    "path": "training/train.py",
+    "existed": true
+  }
+]

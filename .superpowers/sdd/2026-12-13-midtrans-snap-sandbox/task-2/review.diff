@@ -1,0 +1,589 @@
+# Task 2 snapshot diff (no Git repository)
+--- .env.example
++++ .env.example
+@@ -11,5 +11,8 @@
+ SEED_KASIR_PASSWORD=ganti-password-kasir-awal
+ NAMA_TOKO=KasirVision
+ # KV_MIDTRANS_SNAP_EXPIRY_MINUTES=15  # umur awal payment Snap (menit)
++KV_MIDTRANS_SERVER_KEY=
++KV_MIDTRANS_CLIENT_KEY=
++KV_MIDTRANS_IS_PRODUCTION=0
+ # Opsional (Supabase): isi dengan alamat pooler, lalu layanan db tidak dipakai
+ # KV_DATABASE_URL=postgresql://postgres.xxxx:SANDI@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres
+--- README.md
++++ README.md
+@@ -82,15 +82,22 @@
+ - Pengumpulan sampel YOLO berlabel, kesiapan dataset, layar pendaftaran kamera, worker training latar belakang, versi model, evaluasi, aktivasi manual, status, dan rollback.
+ - Deteksi dengan keyakinan rendah atau kelas tak dikenal ditampilkan untuk ditinjau dan tidak otomatis masuk ke keranjang.
+ - Fondasi pembayaran: transaksi Snap tercatat sebagai pending, stok ditahan tanpa dikurangi, pembayaran tunai tetap berjalan, dan layar admin membedakan status pending.
+-- Seluruh perubahan saat ini lulus **56 tes backend**; build frontend lulus.
++- Adapter checkout Snap Sandbox, session checkout persisten untuk retry idempotensi, dan migrasi additive `0005_midtrans_snap_session`.
++- Seluruh perubahan saat ini lulus **75 tes backend**; build frontend lulus.
+ 
+ Belum diselesaikan:
+ 
+-- Pemanggilan Midtrans Snap Sandbox, notifikasi pembayaran terverifikasi, status checkout, dan refund penuh.
++- Notifikasi pembayaran terverifikasi, status checkout, dan refund penuh.
+ - Menu harian/profil toko, pencatatan barang susut, rekonsiliasi shift, dan struk terperinci.
+ 
+ Belum tervalidasi di lingkungan nyata: build Docker/Compose, training YOLO dengan GPU dan dataset toko, serta alur kamera/nampan campuran. Untuk aktivasi model, pastikan artefak model tersimpan tersedia; pemulihan saat artefak aktif hilang masih perlu diperkuat.
+ 
+ ## Kredensial Midtrans Sandbox
+ 
+-Kredensial belum diperlukan untuk melanjutkan implementasi maupun menjalankan tes otomatis; tes provider akan memakai respons mock. Untuk mencoba pembayaran Sandbox sungguhan nanti, masukkan Server Key dan Client Key dari dashboard Sandbox Midtrans ke file `.env` lokal sesuai nama variabel yang didokumentasikan pada tahap integrasi. Jangan kirim atau commit Server Key ke chat/repository. Server Key hanya digunakan backend; kredensial Live tidak digunakan pada fase demo.
++Kredensial belum diperlukan untuk menjalankan aplikasi dengan pembayaran tunai atau tes otomatis; tes provider memakai SDK mock. Untuk checkout Snap Sandbox sungguhan, salin Server Key dan Client Key dari dashboard Sandbox ke file `.env` lokal:
++
++    KV_MIDTRANS_SERVER_KEY=
++    KV_MIDTRANS_CLIENT_KEY=
++    KV_MIDTRANS_IS_PRODUCTION=0
++
++Jangan isi file `.env` dengan kredensial Live, kirim kunci ke chat, atau commit file tersebut. Server Key hanya diteruskan ke container backend dan tidak pernah dikirim ke browser. Tanpa Server Key, hanya permintaan checkout Snap yang gagal secara eksplisit; pembayaran tunai tetap berfungsi. Mode Live ditolak oleh aplikasi.
+--- backend/app/config.py
++++ backend/app/config.py
+@@ -84,3 +84,10 @@
+ MIDTRANS_SNAP_EXPIRY_MINUTES = int(_env("MIDTRANS_SNAP_EXPIRY_MINUTES", "15"))
+ if MIDTRANS_SNAP_EXPIRY_MINUTES < 1:
+     raise RuntimeError("KV_MIDTRANS_SNAP_EXPIRY_MINUTES harus lebih besar dari nol")
++
++MIDTRANS_SERVER_KEY = _env("MIDTRANS_SERVER_KEY", "")
++MIDTRANS_CLIENT_KEY = _env("MIDTRANS_CLIENT_KEY", "")
++_midtrans_mode = _env("MIDTRANS_IS_PRODUCTION", "0").strip().lower()
++if _midtrans_mode not in ("", "0", "false"):
++    raise RuntimeError("Midtrans Live mode dinonaktifkan; KV_MIDTRANS_IS_PRODUCTION harus 0 (Sandbox)")
++MIDTRANS_IS_PRODUCTION = False
+--- backend/app/models/entities.py
++++ backend/app/models/entities.py
+@@ -103,6 +103,8 @@
+     jumlah: Mapped[int] = mapped_column(Integer)
+     status: Mapped[str] = mapped_column(String(32), default="menunggu")
+     kedaluwarsa_pada: Mapped[datetime] = mapped_column(DateTime)
++    snap_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
++    snap_redirect_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+     jenis_pembayaran: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+     provider_transaksi_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+     dibuat_pada: Mapped[datetime] = mapped_column(DateTime, default=sekarang)
+--- backend/app/routers/transaksi.py
++++ backend/app/routers/transaksi.py
+@@ -7,7 +7,8 @@
+ from ..database import get_db
+ from ..deps import hanya_admin, pengguna_aktif
+ from ..models import Pengguna, Transaksi
+-from ..schemas import BatalIn, TransaksiIn
++from ..schemas import BatalIn, SnapCheckoutResponse, TransaksiIn
++from ..services import pembayaran_midtrans
+ from ..services import transaksi as svc
+ 
+ router = APIRouter(prefix="/api/transaksi", tags=["transaksi"])
+@@ -18,7 +19,47 @@
+          u: Pengguna = Depends(pengguna_aktif), db: Session = Depends(get_db)):
+     if idempotency_key is not None and (len(idempotency_key) < 8 or len(idempotency_key) > 64):
+         raise HTTPException(400, "Idempotency-Key harus terdiri dari 8 sampai 64 karakter")
+-    return svc.serialisasi(svc.buat(db, u, data, idempotency_key))
++    transaksi = svc.buat(db, u, data, idempotency_key)
++    if transaksi.metode_bayar != "midtrans_snap":
++        return svc.serialisasi(transaksi)
++
++    pembayaran = transaksi.pembayaran
++    if not pembayaran:
++        raise HTTPException(500, "Catatan pembayaran Snap tidak ditemukan")
++    if not (pembayaran.snap_token and pembayaran.snap_redirect_url):
++        if pembayaran.status != "menunggu" or transaksi.status != "menunggu_pembayaran":
++            raise HTTPException(409, "Pembayaran Snap tidak lagi menunggu checkout")
++        try:
++            session = pembayaran_midtrans.buat_snap(
++                pembayaran.provider_order_id,
++                pembayaran.jumlah,
++                [
++                    {
++                        "id": str(detail.produk_id),
++                        "price": detail.harga_satuan,
++                        "quantity": detail.jumlah,
++                        "name": detail.produk.nama,
++                    }
++                    for detail in transaksi.detail
++                ],
++            )
++        except pembayaran_midtrans.MidtransConfigurationError as exc:
++            raise HTTPException(503, str(exc)) from exc
++        except pembayaran_midtrans.MidtransProviderError as exc:
++            raise HTTPException(502, str(exc)) from exc
++
++        pembayaran.snap_token = session.token
++        pembayaran.snap_redirect_url = session.redirect_url
++        db.commit()
++        db.refresh(pembayaran)
++
++    response = {
++        **svc.serialisasi(transaksi),
++        "payment_status": pembayaran.status,
++        "token": pembayaran.snap_token,
++        "redirect_url": pembayaran.snap_redirect_url,
++    }
++    return SnapCheckoutResponse(**response).model_dump()
+ 
+ 
+ @router.get("")
+--- backend/app/schemas/__init__.py
++++ backend/app/schemas/__init__.py
+@@ -2,7 +2,15 @@
+ import math
+ from typing import Literal, Optional
+ 
+-from pydantic import BaseModel, Field, model_validator
++from pydantic import BaseModel, ConfigDict, Field, model_validator
++
++
++class SnapCheckoutResponse(BaseModel):
++    payment_status: str
++    token: str
++    redirect_url: str
++
++    model_config = ConfigDict(extra="allow")
+ 
+ 
+ class LoginIn(BaseModel):
+--- /dev/null
++++ backend/app/services/pembayaran_midtrans.py
+@@ -0,0 +1,121 @@
++"""Adapter Midtrans Snap untuk lingkungan Sandbox saja."""
++from dataclasses import dataclass
++from typing import Any
++
++import midtransclient
++
++from .. import config
++
++
++class MidtransConfigurationError(RuntimeError):
++    pass
++
++
++class MidtransProviderError(RuntimeError):
++    pass
++
++
++@dataclass(frozen=True)
++class SnapSession:
++    token: str
++    redirect_url: str
++
++
++@dataclass(frozen=True)
++class ProviderStatus:
++    status: str
++    payment_type: str | None
++
++
++@dataclass(frozen=True)
++class ProviderRefund:
++    refund_id: str | None
++    status: str
++
++
++def _client():
++    if config.MIDTRANS_IS_PRODUCTION:
++        raise MidtransConfigurationError("Midtrans Live mode dinonaktifkan; gunakan Sandbox")
++    if not config.MIDTRANS_SERVER_KEY:
++        raise MidtransConfigurationError(
++            "Midtrans Server Key (KV_MIDTRANS_SERVER_KEY) wajib diisi untuk checkout Snap"
++        )
++    return midtransclient.Snap(
++        is_production=False,
++        server_key=config.MIDTRANS_SERVER_KEY,
++        client_key=config.MIDTRANS_CLIENT_KEY,
++    )
++
++
++def _provider_call(call):
++    try:
++        return call()
++    except MidtransConfigurationError:
++        raise
++    except Exception:
++        raise MidtransProviderError("Permintaan ke Midtrans gagal") from None
++
++
++def buat_snap(order_id: str, gross_amount: int, item_details: list[dict[str, Any]]) -> SnapSession:
++    if not isinstance(order_id, str) or not order_id:
++        raise ValueError("order_id harus berupa teks yang tidak kosong")
++    if isinstance(gross_amount, bool) or not isinstance(gross_amount, int) or gross_amount < 1:
++        raise ValueError("gross_amount harus berupa bilangan bulat positif")
++    response = _provider_call(lambda: _client().create_transaction({
++        "transaction_details": {"order_id": order_id, "gross_amount": gross_amount},
++        "item_details": item_details,
++    }))
++    try:
++        token = response["token"]
++        redirect_url = response["redirect_url"]
++    except (KeyError, TypeError) as exc:
++        raise MidtransProviderError("Midtrans mengembalikan respons checkout yang tidak valid") from exc
++    if not isinstance(token, str) or not token or not isinstance(redirect_url, str) or not redirect_url:
++        raise MidtransProviderError("Midtrans mengembalikan respons checkout yang tidak valid")
++    return SnapSession(token=token, redirect_url=redirect_url)
++
++
++def _status(response: Any) -> ProviderStatus:
++    if not isinstance(response, dict):
++        return ProviderStatus("menunggu", None)
++    transaction_status = response.get("transaction_status")
++    if transaction_status == "settlement":
++        status = "berhasil"
++    elif transaction_status == "capture":
++        status = "berhasil" if response.get("fraud_status") == "accept" else "menunggu"
++    elif transaction_status == "pending":
++        status = "menunggu"
++    elif transaction_status in ("deny", "cancel"):
++        status = "gagal"
++    elif transaction_status == "expire":
++        status = "kedaluwarsa"
++    else:
++        status = "menunggu"
++    payment_type = response.get("payment_type")
++    return ProviderStatus(status, payment_type if isinstance(payment_type, str) else None)
++
++
++def ambil_status(order_id: str) -> ProviderStatus:
++    response = _provider_call(lambda: _client().transactions.status(order_id))
++    return _status(response)
++
++
++def minta_refund(order_id: str, amount: int, reason: str, refund_key: str) -> ProviderRefund:
++    if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
++        raise ValueError("amount harus berupa bilangan bulat positif")
++    response = _provider_call(lambda: _client().transactions.refund(order_id, {
++        "amount": amount,
++        "reason": reason,
++        "refund_key": refund_key,
++    }))
++    if not isinstance(response, dict):
++        raise MidtransProviderError("Midtrans mengembalikan respons refund yang tidak valid")
++    refund_id = response.get("refund_key") or response.get("refund_id")
++    refund_status = response.get("refund_status")
++    if refund_status in ("success", "completed"):
++        status = "berhasil"
++    elif refund_status in ("failure", "failed"):
++        status = "gagal"
++    else:
++        status = "menunggu"
++    return ProviderRefund(str(refund_id) if refund_id else None, status)
+--- backend/app/services/transaksi.py
++++ backend/app/services/transaksi.py
+@@ -91,6 +91,9 @@
+             total += sub
+             baris.append((p, v, sub))
+ 
++        if data.metode_bayar == "midtrans_snap" and total < 1:
++            raise HTTPException(400, "Jumlah pembayaran Snap harus lebih besar dari nol")
++
+         if data.metode_bayar == "tunai":
+             if data.uang_diterima is None or data.uang_diterima < total:
+                 raise HTTPException(400, "Uang yang diterima kurang dari total belanja")
+--- /dev/null
++++ backend/migrations/versions/0005_midtrans_snap_session.py
+@@ -0,0 +1,29 @@
++"""Persist Midtrans Snap checkout session for idempotent retries.
++
++Revision ID: 0005_midtrans_snap_session
++Revises: 0004_payment_refunds
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++revision = "0005_midtrans_snap_session"
++down_revision = "0004_payment_refunds"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("pembayaran")}
++    if "snap_token" not in columns:
++        op.add_column("pembayaran", sa.Column("snap_token", sa.String(length=255), nullable=True))
++    if "snap_redirect_url" not in columns:
++        op.add_column("pembayaran", sa.Column("snap_redirect_url", sa.String(length=500), nullable=True))
++
++
++def downgrade() -> None:
++    columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("pembayaran")}
++    if "snap_redirect_url" in columns:
++        op.drop_column("pembayaran", "snap_redirect_url")
++    if "snap_token" in columns:
++        op.drop_column("pembayaran", "snap_token")
+--- backend/requirements.txt
++++ backend/requirements.txt
+@@ -8,6 +8,7 @@
+ bcrypt>=4.0
+ python-multipart>=0.0.9
+ Pillow>=10.0
++midtransclient>=1.4
+ # Opsional, hanya untuk mode YOLO:
+ # ultralytics>=8.2
+ # Untuk pengujian:
+--- /dev/null
++++ backend/tests/test_midtrans_provider.py
+@@ -0,0 +1,252 @@
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import pytest
++
++from app.services import pembayaran_midtrans
++
++
++BACKEND_DIR = Path(__file__).resolve().parents[1]
++
++
++def test_sdk_selects_the_sandbox_snap_url(monkeypatch):
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "sandbox-secret")
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_CLIENT_KEY", "sandbox-client")
++
++    client = pembayaran_midtrans._client()
++
++    assert client.api_config.is_production is False
++    assert client.api_config.get_snap_base_url() == "https://app.sandbox.midtrans.com/snap/v1"
++
++
++class FakeSnap:
++    def __init__(self, response=None, error=None):
++        self.response = response or {"token": "snap-token", "redirect_url": "https://sandbox.example/checkout"}
++        self.error = error
++        self.parameters = None
++
++    def create_transaction(self, parameters):
++        self.parameters = parameters
++        if self.error:
++            raise self.error
++        return self.response
++
++
++def test_snap_uses_sandbox_configuration_and_integer_amount(monkeypatch):
++    instances = []
++
++    class Snap(FakeSnap):
++        def __init__(self, **kwargs):
++            super().__init__()
++            self.config = kwargs
++            instances.append(self)
++
++    monkeypatch.setattr(pembayaran_midtrans.midtransclient, "Snap", Snap)
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "sandbox-secret")
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_CLIENT_KEY", "sandbox-client")
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_IS_PRODUCTION", False)
++
++    session = pembayaran_midtrans.buat_snap(
++        "KV-42-stable", 4200, [{"id": "p1", "price": 1400, "quantity": 3, "name": "Produk"}]
++    )
++
++    assert instances[0].config == {
++        "is_production": False,
++        "server_key": "sandbox-secret",
++        "client_key": "sandbox-client",
++    }
++    assert instances[0].parameters["transaction_details"] == {
++        "order_id": "KV-42-stable",
++        "gross_amount": 4200,
++    }
++    assert isinstance(instances[0].parameters["transaction_details"]["gross_amount"], int)
++    assert session.token == "snap-token"
++    assert session.redirect_url == "https://sandbox.example/checkout"
++
++
++def test_snap_rejects_live_mode_at_startup():
++    env = os.environ.copy()
++    env["KV_MIDTRANS_IS_PRODUCTION"] = "1"
++    result = subprocess.run(
++        [sys.executable, "-c", "import app.config"],
++        cwd=BACKEND_DIR,
++        env=env,
++        capture_output=True,
++        text=True,
++    )
++
++    assert result.returncode != 0
++    assert "Sandbox" in result.stderr
++
++
++def test_missing_server_key_fails_only_when_snap_is_requested(monkeypatch):
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "")
++
++    with pytest.raises(pembayaran_midtrans.MidtransConfigurationError, match="Server Key"):
++        pembayaran_midtrans.buat_snap("KV-42-stable", 4200, [])
++
++
++def test_provider_failure_is_reported_without_echoing_provider_details(monkeypatch):
++    secret = "sandbox-secret"
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", secret)
++    monkeypatch.setattr(
++        pembayaran_midtrans.midtransclient,
++        "Snap",
++        lambda **_kwargs: FakeSnap(error=RuntimeError(f"request failed with {secret}")),
++    )
++
++    with pytest.raises(pembayaran_midtrans.MidtransProviderError) as error:
++        pembayaran_midtrans.buat_snap("KV-42-stable", 4200, [])
++
++    assert secret not in str(error.value)
++
++
++@pytest.mark.parametrize(
++    ("response", "expected"),
++    [
++        ({"transaction_status": "settlement", "payment_type": "qris"}, "berhasil"),
++        ({"transaction_status": "capture", "fraud_status": "accept"}, "berhasil"),
++        ({"transaction_status": "capture", "fraud_status": "challenge"}, "menunggu"),
++        ({"transaction_status": "pending"}, "menunggu"),
++        ({"transaction_status": "deny"}, "gagal"),
++        ({"transaction_status": "cancel"}, "gagal"),
++        ({"transaction_status": "expire"}, "kedaluwarsa"),
++        ({"transaction_status": "unexpected"}, "menunggu"),
++        (None, "menunggu"),
++    ],
++)
++def test_provider_status_maps_conservatively(monkeypatch, response, expected):
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "sandbox-secret")
++
++    class Transactions:
++        def status(self, order_id):
++            assert order_id == "KV-42-stable"
++            return response
++
++    monkeypatch.setattr(
++        pembayaran_midtrans.midtransclient,
++        "Snap",
++        lambda **_kwargs: type("Client", (), {"transactions": Transactions()})(),
++    )
++
++    status = pembayaran_midtrans.ambil_status("KV-42-stable")
++
++    assert status.status == expected
++    expected_type = response.get("payment_type") if isinstance(response, dict) else None
++    assert status.payment_type == expected_type
++
++
++def test_refund_request_returns_identifier_and_pending_state(monkeypatch):
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "sandbox-secret")
++    calls = []
++
++    class Transactions:
++        def refund(self, order_id, parameters):
++            calls.append((order_id, parameters))
++            return {"refund_key": "refund-42", "status_code": "200"}
++
++    monkeypatch.setattr(
++        pembayaran_midtrans.midtransclient,
++        "Snap",
++        lambda **_kwargs: type("Client", (), {"transactions": Transactions()})(),
++    )
++
++    refund = pembayaran_midtrans.minta_refund("KV-42-stable", 4200, "return", "refund-42")
++
++    assert calls == [
++        ("KV-42-stable", {"amount": 4200, "reason": "return", "refund_key": "refund-42"})
++    ]
++    assert refund.refund_id == "refund-42"
++    assert refund.status == "menunggu"
++
++
++@pytest.fixture
++def buat_produk(client, admin):
++    dibuat = []
++
++    def create_product(nama, harga):
++        response = client.post(
++            "/api/produk",
++            headers=admin,
++            json={"nama": nama, "nama_kelas": nama, "harga": harga, "stok": 8},
++        )
++        assert response.status_code == 201, response.text
++        product = response.json()
++        dibuat.append(product["id"])
++        return product
++
++    yield create_product
++    for product_id in dibuat:
++        client.delete(f"/api/produk/{product_id}", headers=admin)
++
++
++def test_snap_checkout_retry_reuses_persisted_session_and_never_exposes_server_key(
++    client, kasir, buat_produk, monkeypatch
++):
++    product_id = buat_produk("uji_midtrans_retry", 1400)["id"]
++    calls = []
++
++    def buat_snap(order_id, gross_amount, item_details):
++        calls.append((order_id, gross_amount, item_details))
++        return pembayaran_midtrans.SnapSession(
++            token="snap-token",
++            redirect_url="https://sandbox.example/checkout",
++        )
++
++    monkeypatch.setattr(pembayaran_midtrans, "buat_snap", buat_snap)
++    monkeypatch.setattr(pembayaran_midtrans.config, "MIDTRANS_SERVER_KEY", "sandbox-secret")
++    headers = {**kasir, "Idempotency-Key": "midtrans-retry-key-1"}
++    payload = {"item": [{"produk_id": product_id, "jumlah": 3}], "metode_bayar": "midtrans_snap"}
++
++    first = client.post("/api/transaksi", headers=headers, json=payload)
++    retry = client.post("/api/transaksi", headers=headers, json=payload)
++
++    assert first.status_code == retry.status_code == 201
++    assert first.json()["payment_status"] == retry.json()["payment_status"] == "menunggu"
++    assert first.json()["token"] == retry.json()["token"] == "snap-token"
++    assert first.json()["redirect_url"] == retry.json()["redirect_url"] == "https://sandbox.example/checkout"
++    assert first.json()["pembayaran"]["status"] == retry.json()["pembayaran"]["status"] == "menunggu"
++    assert len(calls) == 1
++    assert "sandbox-secret" not in first.text
++    assert "server_key" not in first.text.lower()
++
++
++def test_zero_total_snap_order_is_rejected_before_creating_pending_payment(client, kasir, buat_produk):
++    product_id = buat_produk("uji_midtrans_zero", 0)["id"]
++
++    response = client.post(
++        "/api/transaksi",
++        headers=kasir,
++        json={
++            "item": [{"produk_id": product_id, "jumlah": 1}],
++            "metode_bayar": "midtrans_snap",
++        },
++    )
++
++    assert response.status_code == 400
++    assert "lebih besar dari nol" in response.json()["detail"]
++
++
++def test_provider_checkout_failure_keeps_pending_transaction_and_hold(client, kasir, buat_produk, monkeypatch):
++    product_id = buat_produk("uji_midtrans_failure", 1400)["id"]
++    monkeypatch.setattr(
++        pembayaran_midtrans,
++        "buat_snap",
++        lambda *_args: (_ for _ in ()).throw(pembayaran_midtrans.MidtransProviderError("Snap gagal")),
++    )
++
++    response = client.post(
++        "/api/transaksi",
++        headers=kasir,
++        json={"item": [{"produk_id": product_id, "jumlah": 2}], "metode_bayar": "midtrans_snap"},
++    )
++
++    assert response.status_code == 502
++    transactions = client.get("/api/transaksi?status=menunggu_pembayaran", headers=kasir).json()
++    pending = next(transaction for transaction in transactions if transaction["item"][0]["produk_id"] == product_id)
++    assert pending["pembayaran"]["status"] == "menunggu"
++    product = next(item for item in client.get("/api/produk", headers=kasir).json() if item["id"] == product_id)
++    assert product["stok"] == 8
++    assert product["tertahan"] == 2
+--- docker-compose.yml
++++ docker-compose.yml
+@@ -36,6 +36,9 @@
+       KV_SEED_KASIR_PASSWORD: ${SEED_KASIR_PASSWORD}
+       KV_NAMA_TOKO: ${NAMA_TOKO:-KasirVision}
+       KV_CORS_ORIGINS: https://${DOMAIN}
++      KV_MIDTRANS_SERVER_KEY: ${KV_MIDTRANS_SERVER_KEY:-}
++      KV_MIDTRANS_CLIENT_KEY: ${KV_MIDTRANS_CLIENT_KEY:-}
++      KV_MIDTRANS_IS_PRODUCTION: ${KV_MIDTRANS_IS_PRODUCTION:-0}
+     volumes:
+       - uploads:/data
+       - ./frontend/dist:/app/frontend/dist:ro

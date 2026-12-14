@@ -1,0 +1,505 @@
+# Task 4 snapshot diff (no Git repository)
+--- backend/app/detector/yolo_detector.py
++++ backend/app/detector/yolo_detector.py
+@@ -1,9 +1,12 @@
+ """Detektor YOLO (Ultralytics). Model dimuat sekali lalu dipakai ulang."""
+ from io import BytesIO
++from threading import RLock
+ 
+ from PIL import Image
+ 
+ from .. import config
++
++MODEL_LOCK = RLock()
+ 
+ 
+ class DetektorYolo:
+@@ -11,6 +14,9 @@
+     _inst = None
+ 
+     def __init__(self):
++        self.reload()
++
++    def reload(self):
+         if not config.MODEL_PATH.exists():
+             raise RuntimeError(
+                 f"Berkas model tidak ditemukan di {config.MODEL_PATH}. "
+@@ -23,36 +29,43 @@
+             raise RuntimeError(
+                 "Pustaka ultralytics belum terpasang. Jalankan: pip install ultralytics"
+             ) from e
+-        self.model = YOLO(str(config.MODEL_PATH))
++        model = YOLO(str(config.MODEL_PATH))
++        self.model = model
+         self._model_mtime = config.MODEL_PATH.stat().st_mtime_ns
+ 
+     @classmethod
+     def instance(cls):
+-        if cls._inst is None:
+-            cls._inst = cls()
+-        return cls._inst
++        with MODEL_LOCK:
++            if cls._inst is None:
++                cls._inst = cls()
++            return cls._inst
+ 
+     def deteksi(self, data: bytes, kelas: list[str]):
+-        current_mtime = config.MODEL_PATH.stat().st_mtime_ns
+-        if current_mtime != self._model_mtime:
++        with MODEL_LOCK:
++            current_mtime = config.MODEL_PATH.stat().st_mtime_ns
++            if current_mtime != self._model_mtime:
++                try:
++                    self.reload()
++                except Exception as e:
++                    raise RuntimeError("Model aktif baru gagal dimuat") from e
+             try:
+-                from ultralytics import YOLO
+-                self.model = YOLO(str(config.MODEL_PATH))
+-                self._model_mtime = current_mtime
+-            except Exception:
+-                raise RuntimeError("Model aktif baru gagal dimuat")
+-        try:
+-            gambar = Image.open(BytesIO(data)).convert("RGB")
+-        except Exception as e:
+-            raise ValueError("File bukan gambar yang valid") from e
+-        hasil = self.model.predict(gambar, imgsz=640, conf=0.25, verbose=False)[0]
+-        nama = hasil.names
+-        keluaran = []
+-        for b in hasil.boxes:
+-            x1, y1, x2, y2 = [round(float(v)) for v in b.xyxy[0].tolist()]
+-            keluaran.append({
+-                "kelas": nama[int(b.cls[0])],
+-                "keyakinan": round(float(b.conf[0]), 2),
+-                "kotak": [x1, y1, x2, y2],
+-            })
+-        return keluaran, gambar.size
++                gambar = Image.open(BytesIO(data)).convert("RGB")
++            except Exception as e:
++                raise ValueError("File bukan gambar yang valid") from e
++            hasil = self.model.predict(gambar, imgsz=640, conf=0.25, verbose=False)[0]
++            nama = hasil.names
++            keluaran = []
++            for b in hasil.boxes:
++                x1, y1, x2, y2 = [round(float(v)) for v in b.xyxy[0].tolist()]
++                keluaran.append({
++                    "kelas": nama[int(b.cls[0])],
++                    "keyakinan": round(float(b.conf[0]), 2),
++                    "kotak": [x1, y1, x2, y2],
++                })
++            return keluaran, gambar.size
++
++
++def reload_active_model():
++    with MODEL_LOCK:
++        if DetektorYolo._inst is not None:
++            DetektorYolo._inst.reload()
+--- backend/app/main.py
++++ backend/app/main.py
+@@ -17,8 +17,9 @@
+         with SessionLocal() as db:
+             isi_awal(db)
+     with SessionLocal() as db:
+-        from .services.model_training import ensure_active_version
++        from .services.model_training import ensure_active_version, restore_active_version
+         ensure_active_version(db)
++        restore_active_version(db)
+     yield
+ 
+ 
+--- backend/app/routers/model.py
++++ backend/app/routers/model.py
+@@ -1,4 +1,5 @@
+ import json
++import math
+ import re
+ import uuid
+ from pathlib import Path
+@@ -12,11 +13,12 @@
+ from .. import config
+ from ..database import get_db
+ from ..deps import hanya_admin, pengguna_aktif
+-from ..models import Pengguna, Produk, SampelLatih
++from ..models import ModelVersion, Pengguna, Produk, SampelLatih
+ from ..schemas import KotakLatih
+ from ..services.training_data import kesiapan_dataset, simpan_sampel
+ from ..models import TrainingJob
+ from ..services.model_training import (
++    activate_model_version,
+     ensure_active_version,
+     pastikan_ada_kelas_baru,
+     rollback_active_version,
+@@ -26,9 +28,44 @@
+ 
+ 
+ @router.get("/status")
+-def status(u: Pengguna = Depends(pengguna_aktif)):
+-    return {"mode": config.DETEKSI_MODE, "model_ada": config.MODEL_PATH.exists(),
+-            "ambang_terima": config.AMBANG_TERIMA, "ambang_ragu": config.AMBANG_RAGU}
++def status(u: Pengguna = Depends(pengguna_aktif), db: Session = Depends(get_db)):
++    active = db.scalar(
++        select(ModelVersion).where(ModelVersion.aktif.is_(True)).order_by(ModelVersion.id.desc())
++    )
++    latest_job = db.scalar(select(TrainingJob).order_by(TrainingJob.id.desc()))
++    candidate = None
++    for version in db.scalars(
++        select(ModelVersion).where(ModelVersion.aktif.is_(False)).order_by(ModelVersion.id.desc())
++    ):
++        job = db.get(TrainingJob, version.training_job_id) if version.training_job_id else None
++        try:
++            map50 = float((version.metrics or {}).get("map50", -1))
++        except (TypeError, ValueError):
++            map50 = -1
++        if (
++            job and job.status == "succeeded"
++            and math.isfinite(map50) and map50 >= config.TRAINING_MAP50_THRESHOLD
++            and Path(version.artifact_path).is_file()
++        ):
++            candidate = version
++            break
++
++    def ringkasan(version):
++        return {"id": version.id, "versi": version.versi, "metrics": version.metrics}
++
++    return {
++        "mode": config.DETEKSI_MODE,
++        "model_ada": config.MODEL_PATH.exists(),
++        "ambang_terima": config.AMBANG_TERIMA,
++        "ambang_ragu": config.AMBANG_RAGU,
++        "active_version": ringkasan(active) if active else None,
++        "candidate_version": ringkasan(candidate) if candidate else None,
++        "latest_metrics": {
++            "job_id": latest_job.id,
++            "status": latest_job.status,
++            "metrics": latest_job.metrics,
++        } if latest_job else None,
++    }
+ 
+ 
+ @router.post("/sampel", status_code=201)
+@@ -112,6 +149,19 @@
+     return {"aktif": True, "versi_id": version_id}
+ 
+ 
++@router.post("/versi/{version_id}/aktifkan")
++def aktifkan_versi(version_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
++    try:
++        activate_model_version(db, version_id)
++    except LookupError as exc:
++        raise HTTPException(404, str(exc)) from exc
++    except FileNotFoundError as exc:
++        raise HTTPException(404, str(exc)) from exc
++    except ValueError as exc:
++        raise HTTPException(409, str(exc)) from exc
++    return {"aktif": True, "versi_id": version_id}
++
++
+ @router.get("/sampel/{sampel_id}/foto")
+ def foto_sampel(sampel_id: int, u: Pengguna = Depends(hanya_admin), db: Session = Depends(get_db)):
+     sample = db.get(SampelLatih, sampel_id)
+--- backend/app/services/deteksi.py
++++ backend/app/services/deteksi.py
+@@ -33,14 +33,16 @@
+     except RuntimeError as e:
+         raise HTTPException(503, str(e))
+ 
+-    kotak, tak_dikenal = [], []
++    kotak, perlu_tinjau, tak_dikenal = [], [], []
+     jumlah = defaultdict(lambda: {"jumlah": 0, "min_yakin": 1.0})
+     for d in mentah:
+-        if d["keyakinan"] < config.AMBANG_TERIMA:
+-            continue
+         p = peta.get(d["kelas"])
+         if not p:
+             tak_dikenal.append(d["kelas"])
++            perlu_tinjau.append({**d, "alasan": "kelas_tidak_dikenal"})
++            continue
++        if d["keyakinan"] < config.AMBANG_RAGU:
++            perlu_tinjau.append({**d, "nama": p.nama, "alasan": "keyakinan_rendah"})
+             continue
+         kotak.append({**d, "produk_id": p.id, "nama": p.nama})
+         j = jumlah[p.id]
+@@ -54,7 +56,8 @@
+ 
+     if not simpan:  # pemindaian langsung: jangan menimbun foto dan riwayat untuk setiap bingkai
+         return {"riwayat_id": None, "mode": detektor.mode, "foto": None, "lebar": lebar, "tinggi": tinggi,
+-                "waktu_proses_ms": ms, "kotak": kotak, "item": item, "kelas_tak_dikenal": sorted(set(tak_dikenal))}
++                "waktu_proses_ms": ms, "kotak": kotak, "item": item, "perlu_tinjau": perlu_tinjau,
++                "kelas_tak_dikenal": sorted(set(tak_dikenal))}
+ 
+     folder = config.UPLOAD_DIR / "deteksi"
+     folder.mkdir(parents=True, exist_ok=True)
+@@ -66,4 +69,5 @@
+     db.add(r)
+     db.commit()
+     return {"riwayat_id": r.id, "mode": detektor.mode, "foto": f"/api/deteksi/{r.id}/foto", "lebar": lebar, "tinggi": tinggi,
+-            "waktu_proses_ms": ms, "kotak": kotak, "item": item, "kelas_tak_dikenal": sorted(set(tak_dikenal))}
++            "waktu_proses_ms": ms, "kotak": kotak, "item": item, "perlu_tinjau": perlu_tinjau,
++            "kelas_tak_dikenal": sorted(set(tak_dikenal))}
+--- /dev/null
++++ backend/tests/test_model_activation.py
+@@ -0,0 +1,190 @@
++import io
++import sys
++import types
++
++from PIL import Image
++from sqlalchemy import delete
++
++from app import config
++from app.database import SessionLocal
++from app.models import ModelVersion, Produk, TrainingJob
++from app.services import deteksi, model_training
++
++
++def _image():
++    buffer = io.BytesIO()
++    Image.new("RGB", (32, 24), "white").save(buffer, "JPEG")
++    return buffer.getvalue()
++
++
++def _version(db, *, name, path, active, metrics=None, job=None):
++    version = ModelVersion(
++        versi=name,
++        artifact_path=str(path),
++        aktif=active,
++        metrics=metrics,
++        training_job_id=job.id if job else None,
++        known_classes=[],
++    )
++    db.add(version)
++    db.commit()
++    return version
++
++
++def _cleanup(db, names, jobs=()):
++    db.execute(delete(ModelVersion).where(ModelVersion.versi.in_(names)))
++    if jobs:
++        db.execute(delete(TrainingJob).where(TrainingJob.id.in_(jobs)))
++    db.commit()
++
++
++def test_activation_rejects_failed_candidate(client, admin, monkeypatch, tmp_path):
++    model_path = tmp_path / "best.pt"
++    model_path.write_bytes(b"current")
++    monkeypatch.setattr(config, "MODEL_PATH", model_path)
++    monkeypatch.setattr(model_training, "reload_active_model", lambda: None)
++    db = SessionLocal()
++    job_ids = []
++    try:
++        active = _version(db, name="failed-active", path=model_path, active=True, metrics={"map50": 0.9})
++        failed_job = TrainingJob(status="failed", progress=100, metrics={"map50": 0.95})
++        db.add(failed_job)
++        db.commit()
++        job_ids.append(failed_job.id)
++        candidate_path = tmp_path / "failed.pt"
++        candidate_path.write_bytes(b"failed")
++        candidate = _version(
++            db, name="failed-candidate", path=candidate_path, active=False,
++            metrics={"map50": 0.95}, job=failed_job,
++        )
++
++        response = client.post(f"/api/model/versi/{candidate.id}/aktifkan", headers=admin)
++
++        assert response.status_code == 409
++        assert model_path.read_bytes() == b"current"
++        db.refresh(active)
++        db.refresh(candidate)
++        assert active.aktif is True
++        assert candidate.aktif is False
++        status = client.get("/api/model/status", headers=admin).json()
++        assert status["active_version"]["id"] == active.id
++        assert status["latest_metrics"]["status"] == "failed"
++    finally:
++        _cleanup(db, ("failed-active", "failed-candidate"), job_ids)
++        db.close()
++
++
++def test_activation_reloads_model_without_process_restart(client, admin, monkeypatch, tmp_path):
++    model_path = tmp_path / "best.pt"
++    model_path.write_bytes(b"old")
++    previous_artifact = tmp_path / "previous.pt"
++    previous_artifact.write_bytes(b"old")
++    monkeypatch.setattr(config, "MODEL_PATH", model_path)
++    loaded = []
++
++    class FakeYolo:
++        def __init__(self, path):
++            self.artifact = open(path, "rb").read()
++            loaded.append(self.artifact)
++
++        def predict(self, *args, **kwargs):
++            return [types.SimpleNamespace(names={}, boxes=[])]
++
++    monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=FakeYolo))
++    from app.detector.yolo_detector import DetektorYolo
++
++    previous_instance = DetektorYolo._inst
++    DetektorYolo._inst = None
++    db = SessionLocal()
++    job_ids = []
++    try:
++        detector = DetektorYolo.instance()
++        active = _version(db, name="live-active", path=previous_artifact, active=True, metrics={"map50": 0.9})
++        job = TrainingJob(status="succeeded", progress=100, metrics={"map50": 0.95})
++        db.add(job)
++        db.commit()
++        job_ids.append(job.id)
++        candidate_path = tmp_path / "candidate.pt"
++        candidate_path.write_bytes(b"new")
++        candidate = _version(
++            db, name="live-candidate", path=candidate_path, active=False,
++            metrics={"map50": 0.95}, job=job,
++        )
++
++        response = client.post(f"/api/model/versi/{candidate.id}/aktifkan", headers=admin)
++
++        assert response.status_code == 200
++        assert loaded == [b"old", b"new"]
++        detector.deteksi(_image(), [])
++        assert loaded == [b"old", b"new"]
++        response = client.post(f"/api/model/versi/{active.id}/rollback", headers=admin)
++        assert response.status_code == 200
++        assert loaded == [b"old", b"new", b"old"]
++        assert model_path.read_bytes() == b"old"
++        db.refresh(active)
++        assert active.aktif is True
++    finally:
++        _cleanup(db, ("live-active", "live-candidate"), job_ids)
++        db.close()
++        DetektorYolo._inst = previous_instance
++
++
++def test_active_model_persists_across_restart(monkeypatch, tmp_path):
++    model_path = tmp_path / "best.pt"
++    artifact = tmp_path / "versions" / "v3" / "best.pt"
++    artifact.parent.mkdir(parents=True)
++    artifact.write_bytes(b"persisted")
++    monkeypatch.setattr(config, "MODEL_PATH", model_path)
++    db = SessionLocal()
++    try:
++        active = _version(db, name="restart-active", path=artifact, active=True, metrics={"map50": 0.9})
++        model_path.write_bytes(b"stale")
++
++        assert model_training.restore_active_version(db) is True
++        db.close()
++        with SessionLocal() as restarted_db:
++            selected = restarted_db.get(ModelVersion, active.id)
++            assert selected.aktif is True
++            assert model_path.read_bytes() == b"persisted"
++    finally:
++        if db.is_active:
++            _cleanup(db, ("restart-active",))
++            db.close()
++
++
++def test_low_confidence_detections_are_not_added_to_cart(monkeypatch, tmp_path):
++    monkeypatch.setattr(config, "AMBANG_TERIMA", 0.5)
++    monkeypatch.setattr(config, "AMBANG_RAGU", 0.7)
++    db = SessionLocal()
++    product = Produk(
++        nama="Review Product",
++        nama_kelas=f"review_product_{tmp_path.name.replace('-', '_')}",
++        harga=1000,
++        stok=5,
++    )
++    db.add(product)
++    db.commit()
++
++    class FakeDetector:
++        mode = "yolo"
++
++        def deteksi(self, data, classes):
++            return [
++                {"kelas": product.nama_kelas, "keyakinan": 0.65, "kotak": [1, 2, 10, 12]},
++                {"kelas": product.nama_kelas, "keyakinan": 0.45, "kotak": [2, 3, 11, 13]},
++                {"kelas": "unknown_class", "keyakinan": 0.95, "kotak": [3, 4, 12, 14]},
++            ], (32, 24)
++
++    monkeypatch.setattr(deteksi, "ambil_detektor", FakeDetector)
++    try:
++        result = deteksi.proses(db, None, _image(), "image/jpeg", simpan=False)
++
++        assert result["item"] == []
++        assert len(result["perlu_tinjau"]) == 3
++        assert {candidate["alasan"] for candidate in result["perlu_tinjau"]} == {
++            "keyakinan_rendah", "kelas_tidak_dikenal",
++        }
++    finally:
++        db.delete(product)
++        db.commit()
++        db.close()
+--- frontend/src/pages/Scan.jsx
++++ frontend/src/pages/Scan.jsx
+@@ -66,7 +66,9 @@
+       setStatus("terbaca");
+       setInfo(hasil.item.length
+         ? `${hasil.item.length} jenis produk terdeteksi dalam ${hasil.waktu_proses_ms} ms${hasil.mode === "simulasi" ? " (mode simulasi)" : ""}.`
+-        : "Belum ada produk yang dikenali. Atur posisi barang lalu pindai ulang.");
++        : hasil.perlu_tinjau?.length
++          ? "Ada kandidat yang perlu ditinjau; kandidat ini tidak ditambahkan otomatis."
++          : "Belum ada produk yang dikenali. Atur posisi barang lalu pindai ulang.");
+     } catch (e) {
+       setGalat(e.message);
+     } finally { setSibuk(false); sibukRef.current = false; }
+@@ -211,6 +213,23 @@
+               </ul>
+             </>
+           )}
++          {deteksi?.perlu_tinjau?.length > 0 && (
++            <section className="hasil-tinjauan" aria-live="polite">
++              <h3>Perlu ditinjau</h3>
++              <p className="redup">Kandidat ini tidak ditambahkan otomatis ke keranjang.</p>
++              <ul className="daftar-hasil">
++                {deteksi.perlu_tinjau.map((k, i) => (
++                  <li key={`${k.kelas}-${i}`}>
++                    <div>
++                      <b>{k.nama || k.kelas}</b>
++                      <small>{k.alasan === "kelas_tidak_dikenal" ? "Kelas belum terdaftar" : "Keyakinan rendah"}</small>
++                    </div>
++                    <span className="qty">{Math.round(k.keyakinan * 100)}%</span>
++                  </li>
++                ))}
++              </ul>
++            </section>
++          )}
+           <button className="tautan" onClick={() => setManual(true)}>+ Tambah produk manual</button>
+         </aside>
+       </div>
+--- frontend/src/staff/Deteksi.jsx
++++ frontend/src/staff/Deteksi.jsx
+@@ -48,6 +48,15 @@
+     }
+   }
+ 
++  async function aktifkanKandidat() {
++    try {
++      await api.post(`/api/model/versi/${status.candidate_version.id}/aktifkan`);
++      muat();
++    } catch (e) {
++      setGalat(e.message);
++    }
++  }
++
+   return (
+     <>
+       <div className="judul-baris"><h2>Riwayat Deteksi</h2></div>
+@@ -57,6 +66,18 @@
+           <span>Berkas model: <b>{status.model_ada ? "ada" : "belum ada"}</b></span>
+           <span>Ambang terima: <b>{status.ambang_terima}</b></span>
+           <span>Ambang ragu: <b>{status.ambang_ragu}</b></span>
++          <span>Versi aktif: <b>{status.active_version?.versi || "belum ada"}</b></span>
++          {status.candidate_version && (
++            <span>Kandidat: <b>{status.candidate_version.versi}</b> (mAP@0.5 {status.candidate_version.metrics?.map50})</span>
++          )}
++          {status.latest_metrics && (
++            <span>Training terbaru: <b>{status.latest_metrics.status}</b>
++              {status.latest_metrics.metrics?.map50 !== undefined && ` (mAP@0.5 ${status.latest_metrics.metrics.map50})`}
++            </span>
++          )}
++          {status.candidate_version && (
++            <button className="tombol tipis" onClick={aktifkanKandidat}>Aktifkan kandidat</button>
++          )}
+           {status.mode === "simulasi" && <em className="lencana">Hasil deteksi masih simulasi</em>}
+         </div>
+       )}
